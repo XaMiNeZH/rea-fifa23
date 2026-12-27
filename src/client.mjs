@@ -8,6 +8,7 @@ import {
   VoipTopology,
 } from './constants.mjs';
 import { resolveDirectoryEndpoint } from './directory-service.mjs';
+import { buildRedactedDiagnosticBundle } from './diagnostics.mjs';
 import { MultiplayerError } from './errors.mjs';
 import { InputSynchronizer } from './input-sync.mjs';
 import { NetworkProber } from './network-prober.mjs';
@@ -45,6 +46,8 @@ export class MultiplayerClient extends EventEmitter {
     criticalPacketLossRatio = DEFAULT_CONFIG.criticalPacketLossRatio,
     checksumIntervalFrames = DEFAULT_CONFIG.checksumIntervalFrames,
     inputDelayFrames = DEFAULT_CONFIG.inputDelayFrames,
+    telemetryOptIn = DEFAULT_CONFIG.telemetryOptIn,
+    buildHash = '1.0.0',
   } = {}) {
     super();
     this.clientVersion = clientVersion;
@@ -70,6 +73,9 @@ export class MultiplayerClient extends EventEmitter {
     this.currentSession = null;
     this.searchActive = false;
     this.searchCancelled = false;
+    this.telemetryOptIn = Boolean(telemetryOptIn);
+    this.buildHash = buildHash;
+    this.errorCodes = [];
     this.telemetryQueue = [];
 
     this.prober = new NetworkProber({
@@ -79,7 +85,10 @@ export class MultiplayerClient extends EventEmitter {
       disableUpnp,
       ssdpAddress,
       ssdpPort,
-      onTelemetry: (evt) => this.telemetryQueue.push(evt),
+      onTelemetry: (evt) => {
+        if (evt?.error_code) this.errorCodes.push(evt.error_code);
+        if (this.telemetryOptIn) this.telemetryQueue.push(evt);
+      },
     });
 
     this.transport = new MatchTransport({
@@ -413,9 +422,61 @@ export class MultiplayerClient extends EventEmitter {
   }
 
   async flushTelemetry() {
+    if (!this.telemetryOptIn) return { accepted: 0, skipped: 'opt_out' };
     if (!this.rpc || !this.telemetryQueue.length) return { accepted: 0 };
     const batch = this.telemetryQueue.splice(0, this.telemetryQueue.length);
     return this.rpc.request('telemetry.upload', { events: batch });
+  }
+
+  getFallbackOptions() {
+    const hasSunset = Boolean(this.directoryInfo?.sunset_notices?.length);
+    const isUnreachable = this.lastError?.code === ErrorCode.DIRECTORY_UNREACHABLE;
+    if (hasSunset || isUnreachable) {
+      return {
+        offline: true,
+        lan: true,
+        reason: hasSunset ? 'sunset' : 'outage',
+        notices: this.directoryInfo?.sunset_notices ?? [],
+      };
+    }
+    return { offline: true, lan: true, reason: null, notices: [] };
+  }
+
+  async issueResumeToken(ttlMs = DEFAULT_CONFIG.reconnectGraceWindowMs) {
+    if (!this.currentSession) {
+      throw new MultiplayerError(ErrorCode.INVALID_STATE, 'No active session for resume token');
+    }
+    return this._rpcAuthed('session.issueResumeToken', {
+      session_id: this.currentSession.session_id,
+      ttl_ms: ttlMs,
+    });
+  }
+
+  async reconnectWithToken(sessionId, resumeToken, expectedChecksum = null) {
+    const res = await this._rpcAuthed('session.reconnect', {
+      session_id: sessionId,
+      resume_token: resumeToken,
+      expected_checksum: expectedChecksum,
+    });
+    this.currentSession = res.session;
+    this._setState(ClientState.IN_MATCH);
+    return res;
+  }
+
+  exportDiagnostics() {
+    return buildRedactedDiagnosticBundle({
+      clientVersion: this.clientVersion,
+      buildHash: this.buildHash,
+      stateTransitions: this.stateHistory,
+      networkProfile: this.networkProfile,
+      qualityTimeline: this.sync ? [this.sync.getQualitySnapshot()] : [],
+      errorCodes: this.errorCodes,
+      rawContext: {
+        identity: this.identity,
+        directory: this.directoryInfo,
+        lastError: this.lastError ? this.lastError.toJSON() : null,
+      },
+    });
   }
 
   async close() {

@@ -1,6 +1,7 @@
 export * from './constants.mjs';
 export * from './errors.mjs';
 export * from './protocol.mjs';
+export * from './diagnostics.mjs';
 export * from './directory-service.mjs';
 export * from './identity-service.mjs';
 export * from './qos-service.mjs';

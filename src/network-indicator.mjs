@@ -129,7 +129,7 @@ export class NetworkQualityIndicatorEngine {
         this.lastTransitionMs = timestamp_ms;
         this.transitionCount += 1;
       }
-    } else if (LEVEL_RANK[this.underlyingLevel] > LEVEL_RANK.GOOD) {
+    } else if (LEVEL_RANK[this.underlyingLevel] > LEVEL_RANK[NetworkIndicatorLevel.GOOD]) {
       // Safe-zone recovery: must drop below threshold * safe_zone_recovery_ratio AND respect cooldown
       const ratio = this.config.safe_zone_recovery_ratio;
       const recoveryCandidate = this._evaluateTargetLevel(metrics, ratio);

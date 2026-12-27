@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { DEFAULT_CONFIG, ErrorCode, LossAlert } from './constants.mjs';
+import { DEFAULT_CONFIG, ErrorCode, LossAlert, SyncMode } from './constants.mjs';
 import { MultiplayerError } from './errors.mjs';
 
 /**
@@ -21,6 +21,12 @@ export class InputSynchronizer extends EventEmitter {
     criticalPacketLossRatio = DEFAULT_CONFIG.criticalPacketLossRatio,
     checksumIntervalFrames = DEFAULT_CONFIG.checksumIntervalFrames,
     tickRateHz = DEFAULT_CONFIG.tickRateHz,
+    syncMode = DEFAULT_CONFIG.syncMode,
+    minDelayFrames = DEFAULT_CONFIG.minDelayFrames,
+    maxDelayFrames = DEFAULT_CONFIG.maxDelayFrames,
+    maxRollbackFrames = DEFAULT_CONFIG.maxRollbackFrames,
+    jitterWindowSamples = DEFAULT_CONFIG.jitterWindowSamples,
+    safeDelayChangeIntervalFrames = DEFAULT_CONFIG.safeDelayChangeIntervalFrames,
   } = {}) {
     super();
     this.sessionId = sessionId;
@@ -32,15 +38,25 @@ export class InputSynchronizer extends EventEmitter {
     this.criticalPacketLossRatio = criticalPacketLossRatio;
     this.checksumIntervalFrames = checksumIntervalFrames;
     this.tickRateHz = tickRateHz;
+    this.syncMode = syncMode;
+    this.minDelayFrames = minDelayFrames;
+    this.maxDelayFrames = maxDelayFrames;
+    this.maxRollbackFrames = maxRollbackFrames;
+    this.jitterWindowSamples = jitterWindowSamples;
+    this.safeDelayChangeIntervalFrames = safeDelayChangeIntervalFrames;
 
     this.localFrame = 0;
     this.outboundQueue = [];
     this.localInputs = new Map(); // frame -> payload
     this.remoteInputs = new Map(); // sender -> Map<frame, payload>
+    this.predictedRemoteInputs = new Map(); // sender -> Map<frame, payload>
+    this.snapshots = new Map(); // frame -> { state, checksum }
     this.localChecksums = new Map(); // frame -> checksum
     this.expectedRemoteFrame = new Map(); // sender -> next frame
+    this.jitterSamples = [];
     this.receivedCount = 0;
     this.missingCount = 0;
+    this.rollbackCount = 0;
     this.lastLossAlert = LossAlert.NONE;
     this.overflowed = false;
   }
@@ -121,6 +137,29 @@ export class InputSynchronizer extends EventEmitter {
 
     store.set(packet.frame_number, packet.input_payload_bytes);
     this.receivedCount += 1;
+
+    // Hybrid rollback reconciliation when a delayed packet contradicts a predicted frame
+    let rollback = null;
+    if (this.syncMode === SyncMode.ROLLBACK_ASSISTED) {
+      const predStore = this.predictedRemoteInputs.get(sender);
+      const predicted = predStore?.get(packet.frame_number);
+      if (predicted !== undefined && predicted !== packet.input_payload_bytes) {
+        const rawDepth = Math.max(1, this.localFrame - packet.frame_number);
+        const depth = Math.min(rawDepth, this.maxRollbackFrames);
+        const clamped = rawDepth > this.maxRollbackFrames;
+        this.rollbackCount += 1;
+        rollback = {
+          sender,
+          to_frame: packet.frame_number,
+          from_frame: this.localFrame,
+          depth,
+          clamped,
+        };
+        predStore.delete(packet.frame_number);
+        this.emit('rollback', rollback);
+      }
+    }
+
     this.expectedRemoteFrame.set(sender, Math.max(prevExpected ?? 0, packet.frame_number + 1));
 
     this._evaluateLossAlert();
@@ -139,11 +178,75 @@ export class InputSynchronizer extends EventEmitter {
           diagnostic_log_ref: null,
         };
         this.emit('desync', record);
-        return { accepted: true, desync: record };
+        return { accepted: true, desync: record, rollback };
       }
     }
 
-    return { accepted: true, desync: null };
+    return { accepted: true, desync: null, rollback };
+  }
+
+  saveSnapshot(frame, state, checksum) {
+    this.snapshots.set(frame, { state: structuredClone(state), checksum });
+    // Retain bounded history
+    if (this.snapshots.size > this.maxRollbackFrames + 4) {
+      const oldest = Math.min(...this.snapshots.keys());
+      this.snapshots.delete(oldest);
+    }
+  }
+
+  predictRemoteInput(sender, frame) {
+    const store = this.remoteInputs.get(sender);
+    let lastKnown = 'idle';
+    if (store?.size) {
+      const prevFrames = [...store.keys()].filter((f) => f < frame).sort((a, b) => b - a);
+      if (prevFrames.length) lastKnown = store.get(prevFrames[0]);
+    }
+    if (!this.predictedRemoteInputs.has(sender)) {
+      this.predictedRemoteInputs.set(sender, new Map());
+    }
+    this.predictedRemoteInputs.get(sender).set(frame, lastKnown);
+    return lastKnown;
+  }
+
+  reconcileRollback({ toFrame, applyInput, computeChecksum }) {
+    const snapFrame = [...this.snapshots.keys()]
+      .filter((f) => f <= toFrame)
+      .sort((a, b) => b - a)[0];
+    if (snapFrame === undefined) return null;
+    const base = structuredClone(this.snapshots.get(snapFrame).state);
+    const startFrame = Math.max(snapFrame + 1, this.localFrame - this.maxRollbackFrames);
+    let state = base;
+    for (let f = startFrame; f <= toFrame; f++) {
+      const localIn = this.localInputs.get(f) ?? 'idle';
+      state = applyInput(state, f, localIn);
+    }
+    const checksum = computeChecksum ? computeChecksum(state) : null;
+    this.saveSnapshot(toFrame, state, checksum);
+    return { frame: toFrame, state, checksum };
+  }
+
+  recordArrivalSample(jitterMs, { currentFrame = this.localFrame } = {}) {
+    this.jitterSamples.push(Math.max(0, jitterMs));
+    if (this.jitterSamples.length > this.jitterWindowSamples) {
+      this.jitterSamples.shift();
+    }
+    if (currentFrame % this.safeDelayChangeIntervalFrames !== 0) {
+      return { changed: false, delay: this.inputDelayFrames };
+    }
+    const avgJitter = this.jitterSamples.reduce((a, b) => a + b, 0) / this.jitterSamples.length;
+    const frameMs = 1000 / this.tickRateHz;
+    const targetDelay = Math.max(
+      this.minDelayFrames,
+      Math.min(this.maxDelayFrames, Math.ceil(avgJitter / frameMs)),
+    );
+    if (targetDelay === this.inputDelayFrames) {
+      return { changed: false, delay: this.inputDelayFrames, avg_jitter_ms: avgJitter };
+    }
+    const step = targetDelay > this.inputDelayFrames ? 1 : -1;
+    const previous = this.inputDelayFrames;
+    this.inputDelayFrames += step;
+    this.emit('delay_adjusted', { previous, next: this.inputDelayFrames, avg_jitter_ms: avgJitter });
+    return { changed: true, previous, delay: this.inputDelayFrames, avg_jitter_ms: avgJitter };
   }
 
   recordSimulatedLoss(droppedPackets = 1) {

@@ -1,8 +1,20 @@
 import crypto from 'node:crypto';
 import tls from 'node:tls';
-import { CrossplayPolicy, DEFAULT_CONFIG, ErrorCode, TerminationReason, Topology, VerificationStatus, VoipTopology } from './constants.mjs';
+import { LobbyArbitratorManager } from './arbitrator.mjs';
+import {
+  CrossplayPolicy,
+  DEFAULT_CONFIG,
+  ErrorCode,
+  SOCIAL_CONTRACT_VERSION,
+  TerminationReason,
+  Topology,
+  VerificationStatus,
+  VoipTopology,
+} from './constants.mjs';
+import { checkPreInviteCompatibility, createCrossplayDescriptor } from './crossplay-policy.mjs';
 import { MultiplayerError } from './errors.mjs';
 import { RpcConnection } from './protocol.mjs';
+import { ReservationLeaseManager } from './reservations.mjs';
 
 /**
  * Cloud Matchmaking, Session, Social, Host Migration & Idempotent Reporting Backend.
@@ -41,6 +53,10 @@ export class MatchmakingBackend {
     this.telemetryEvents = [];
     this.desyncRecords = [];
     this.leaderboards = new Map(); // mode_id -> Map<player_id, score>
+    this.reservations = new ReservationLeaseManager({
+      sessionValidator: (sessionId) => this.sessions.has(sessionId),
+    });
+    this.arbitrators = new LobbyArbitratorManager();
   }
 
   async start() {
@@ -190,6 +206,174 @@ export class MatchmakingBackend {
         return [...board.entries()]
           .map(([player_id, score]) => ({ player_id, score }))
           .sort((a, b) => b.score - a.score);
+      }
+
+      case 'social.contractInfo': {
+        this._requireAuth(rpc, getAuth, msg);
+        return {
+          contract_version: SOCIAL_CONTRACT_VERSION,
+          capabilities: ['friends', 'presence', 'privacy', 'invites', 'groups', 'coop_lobby'],
+          retry_policy: {
+            max_retries: DEFAULT_CONFIG.socialMaxRetries,
+            retry_delay_ms: DEFAULT_CONFIG.socialRetryDelayMs,
+          },
+        };
+      }
+
+      case 'crossplay.checkInvite': {
+        const acct = this._requireAuth(rpc, getAuth, msg);
+        const localDesc = createCrossplayDescriptor({
+          platform_family: acct.platform_id,
+          crossplay_opt_in: acct.crossplay_opt_in,
+          ...(params.local_descriptor ?? {}),
+        });
+        let targetInput = params.target_descriptor ?? {};
+        if (params.target_account_id) {
+          const targetAcct = this.identityService.accounts.get(params.target_account_id);
+          if (targetAcct) {
+            targetInput = {
+              platform_family: targetAcct.platform_id,
+              crossplay_opt_in: targetAcct.crossplay_opt_in,
+              ...targetInput,
+            };
+          }
+        }
+        return checkPreInviteCompatibility(localDesc, targetInput, {
+          globalEnabled: params.global_enabled !== false,
+        });
+      }
+
+      case 'reservation.createJoin': {
+        const acct = this._requireAuth(rpc, getAuth, msg);
+        const session = this.sessions.get(params.session_id);
+        return this.reservations.createJoinLease({
+          session_id: params.session_id,
+          owner_player_id: params.owner_player_id ?? acct.account_id,
+          seat_slot: params.seat_slot,
+          group_id: params.group_id ?? null,
+          join_ttl_ms: params.join_ttl_ms,
+          disconnect_ttl_ms: params.disconnect_ttl_ms,
+          max_players: session?.max_players ?? null,
+          occupied_count: session?.players.length ?? 0,
+        });
+      }
+
+      case 'reservation.convertDisconnect': {
+        const acct = this._requireAuth(rpc, getAuth, msg);
+        return this.reservations.convertToDisconnectLease({
+          lease_id: params.lease_id ?? null,
+          session_id: params.session_id,
+          player_id: params.player_id ?? acct.account_id,
+          seat_slot: params.seat_slot ?? 0,
+          group_id: params.group_id ?? null,
+          disconnect_ttl_ms: params.disconnect_ttl_ms,
+        });
+      }
+
+      case 'reservation.claim': {
+        const acct = this._requireAuth(rpc, getAuth, msg);
+        return this.reservations.claimLease({
+          lease_id: params.lease_id,
+          session_id: params.session_id ?? null,
+          player_id: params.player_id ?? acct.account_id,
+        });
+      }
+
+      case 'reservation.transfer': {
+        this._requireAuth(rpc, getAuth, msg);
+        const eligibilityCheck = params.eligibility_check_policy
+          ? (toPlayerId) => {
+              const targetAcct = this.identityService.accounts.get(toPlayerId);
+              if (!targetAcct) return { allowed: false, reason: 'Target account not found' };
+              return checkPreInviteCompatibility(params.eligibility_check_policy, {
+                platform_family: targetAcct.platform_id,
+                crossplay_opt_in: targetAcct.crossplay_opt_in,
+              });
+            }
+          : null;
+        return this.reservations.transferLease({
+          lease_id: params.lease_id,
+          to_player_id: params.to_player_id,
+          eligibilityCheck,
+          releaseOnIneligible: Boolean(params.release_on_ineligible),
+        });
+      }
+
+      case 'reservation.release': {
+        this._requireAuth(rpc, getAuth, msg);
+        return this.reservations.releaseLease(params.lease_id);
+      }
+
+      case 'reservation.list': {
+        this._requireAuth(rpc, getAuth, msg);
+        return this.reservations.getSessionLeases(params.session_id, {
+          includeInactive: Boolean(params.include_inactive),
+        });
+      }
+
+      case 'reservation.expire': {
+        this._requireAuth(rpc, getAuth, msg);
+        return { expired: this.reservations.expireStale(params.now ?? Date.now()) };
+      }
+
+      case 'arbitrator.init': {
+        const acct = this._requireAuth(rpc, getAuth, msg);
+        const session = this.sessions.get(params.session_id);
+        if (!session) throw new MultiplayerError(ErrorCode.SESSION_NOT_FOUND, 'Session not found');
+        const arbState = this.arbitrators.initialize({
+          session_id: session.session_id,
+          arbitrator_player_id: params.arbitrator_player_id ?? session.host_player_id ?? acct.account_id,
+          arbitration_timeout_ms: params.arbitration_timeout_ms,
+          group_attributes: params.group_attributes,
+          player_attributes: params.player_attributes,
+          session_attributes: params.session_attributes,
+          default_formation_id: params.default_formation_id ?? null,
+          tactic_preset_id: params.tactic_preset_id ?? null,
+        });
+        this._notifySession(session, 'arbitrator.updated', { arbitrator_state: arbState });
+        return arbState;
+      }
+
+      case 'arbitrator.update': {
+        const acct = this._requireAuth(rpc, getAuth, msg);
+        const session = this.sessions.get(params.session_id);
+        if (!session) throw new MultiplayerError(ErrorCode.SESSION_NOT_FOUND, 'Session not found');
+        const arbState = this.arbitrators.applyUpdate({
+          ...params,
+          sender_player_id: params.sender_player_id ?? acct.account_id,
+        });
+        this._notifySession(session, 'arbitrator.updated', { arbitrator_state: arbState });
+        return arbState;
+      }
+
+      case 'arbitrator.get': {
+        this._requireAuth(rpc, getAuth, msg);
+        return this.arbitrators.getState(params.session_id);
+      }
+
+      case 'arbitrator.handoff': {
+        this._requireAuth(rpc, getAuth, msg);
+        const session = this.sessions.get(params.session_id);
+        if (!session) throw new MultiplayerError(ErrorCode.SESSION_NOT_FOUND, 'Session not found');
+        const handoff = this.arbitrators.handoff({
+          session_id: session.session_id,
+          candidates: params.candidates ?? session.players.map((p) => p.player_id),
+          elapsed_ms: params.elapsed_ms ?? 0,
+          preferred_successor_id: params.preferred_successor_id ?? null,
+        });
+        if (handoff.handed_off) {
+          session.host_player_id = handoff.state.arbitrator_player_id;
+          this._notifySession(session, 'arbitrator.handoff', handoff.handoff_event);
+        } else {
+          session.state = TerminationReason.HOST_FAILED;
+          this._notifySession(session, 'session.ended', {
+            reason: TerminationReason.HOST_FAILED,
+            error_code: handoff.error_code,
+          });
+          this.sessions.delete(session.session_id);
+          this.arbitrators.delete(session.session_id);
+        }
+        return handoff;
       }
 
       case 'group.create': {
@@ -377,6 +561,7 @@ export class MatchmakingBackend {
         session.players = session.players.filter((p) => p.player_id !== acct.account_id);
         if (session.players.length === 0) {
           this.sessions.delete(session.session_id);
+          this.arbitrators.delete(session.session_id);
           return { status: 'destroyed' };
         }
         this._notifySession(session, 'session.playerLeft', { player_id: acct.account_id, players: session.players });
@@ -388,7 +573,46 @@ export class MatchmakingBackend {
         if (!session) throw new MultiplayerError(ErrorCode.SESSION_NOT_FOUND, 'Session not found');
         const oldHost = session.host_player_id;
         session.players = session.players.filter((p) => p.player_id !== oldHost);
+        const hasArbitrator = Boolean(this.arbitrators.getState(session.session_id));
         if (session.topology === Topology.PEER_HOSTED && session.players.length > 0 && params.allow_migration !== false) {
+          if (hasArbitrator) {
+            const handoff = this.arbitrators.handoff({
+              session_id: session.session_id,
+              candidates: session.players.map((p) => p.player_id),
+              elapsed_ms: params.handoff_elapsed_ms ?? 0,
+              preferred_successor_id: params.preferred_successor_id ?? null,
+            });
+            if (!handoff.handed_off) {
+              session.state = TerminationReason.HOST_FAILED;
+              this._notifySession(session, 'session.ended', {
+                reason: TerminationReason.HOST_FAILED,
+                error_code: handoff.error_code,
+              });
+              this.sessions.delete(session.session_id);
+              this.arbitrators.delete(session.session_id);
+              return {
+                migrated: false,
+                reason: TerminationReason.HOST_FAILED,
+                error_code: handoff.error_code,
+                arbitrator_state: handoff.state,
+              };
+            }
+            const newHostId = handoff.state.arbitrator_player_id;
+            session.host_player_id = newHostId;
+            this._notifySession(session, 'arbitrator.handoff', handoff.handoff_event);
+            this._notifySession(session, 'session.hostMigration', {
+              old_host_id: oldHost,
+              new_host_id: newHostId,
+              players: session.players,
+              arbitrator_handoff: handoff.handoff_event,
+            });
+            return {
+              migrated: true,
+              new_host_id: newHostId,
+              arbitrator_handoff: handoff.handoff_event,
+            };
+          }
+
           const newHost = session.players[0];
           session.host_player_id = newHost.player_id;
           this._notifySession(session, 'session.hostMigration', {
@@ -401,6 +625,7 @@ export class MatchmakingBackend {
         session.state = TerminationReason.HOST_FAILED;
         this._notifySession(session, 'session.ended', { reason: TerminationReason.HOST_FAILED });
         this.sessions.delete(session.session_id);
+        this.arbitrators.delete(session.session_id);
         return { migrated: false, reason: TerminationReason.HOST_FAILED };
       }
 
@@ -462,7 +687,19 @@ export class MatchmakingBackend {
 
       case 'report.submit': {
         const acct = this._requireAuth(rpc, getAuth, msg);
-        const report = params.report;
+        const rawReport = params.report;
+        const env = rawReport.common_envelope ?? null;
+        const report = env
+          ? {
+              ...rawReport,
+              reporting_id: rawReport.reporting_id ?? env.reporting_id,
+              mode_schema_type: rawReport.mode_schema_type ?? env.mode_schema_type ?? 'standard',
+              termination_reason: rawReport.termination_reason ?? env.termination_reason ?? TerminationReason.COMPLETED,
+              player_reports: rawReport.player_reports ?? env.player_reports ?? [],
+              checkpoint_hash: rawReport.checkpoint_hash ?? env.checkpoint_hash ?? null,
+              desync_id: rawReport.desync_id ?? env.desync_id ?? null,
+            }
+          : rawReport;
         const key = `${report.reporting_id}:${acct.account_id}`;
         if (this.reports.has(key)) {
           return { status: 'duplicate_ignored', reporting_id: report.reporting_id };

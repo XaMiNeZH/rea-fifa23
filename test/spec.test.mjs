@@ -19,8 +19,10 @@ import {
   NetworkProber,
   QosService,
   RelayService,
+  SyncMode,
   TerminationReason,
   Topology,
+  VerificationStatus,
   VoipTopology,
   bindUdpPortWithRetry,
 } from '../src/index.mjs';
@@ -117,7 +119,7 @@ after(async () => {
   certs.cleanup();
 });
 
-describe('Spec Verification Suite (TC-01 to TC-25)', () => {
+describe('Spec Verification Suite (TC-01 to TC-33)', () => {
   test('TC-01: Boot / Offline enters Offline immediately with no network calls', async () => {
     const client = makeClient({ offline: true, directoryConfig: null });
     const res = await client.connectOnline({ account_id: 'alice', credential: 'pw1' });
@@ -236,7 +238,7 @@ describe('Spec Verification Suite (TC-01 to TC-25)', () => {
   });
 
   test('TC-09: QoS Failure Tolerance emits telemetry and degrades without crashing', async () => {
-    const client = makeClient({ qosBaseUrl: 'https://127.0.0.1:1' });
+    const client = makeClient({ qosBaseUrl: 'https://127.0.0.1:1', telemetryOptIn: true });
     const res = await client.connectOnline({ account_id: 'alice', credential: 'pw1' });
     assert.equal(res.state, ClientState.READY);
     assert.equal(res.networkProfile.degraded, true);
@@ -658,5 +660,235 @@ describe('Spec Verification Suite (TC-01 to TC-25)', () => {
     } finally {
       await browser.stop();
     }
+  });
+
+  test('TC-26: Sunset / Outage LAN Fallback exposes one-click offline and LAN options', async () => {
+    const sunsetDir = new DirectoryService({ tlsOptions: certs.valid });
+    sunsetDir.registerEnvironment('production', {
+      host: '127.0.0.1',
+      port: backendAddr.port,
+      sunset_notices: [{ message: 'online service retiring soon' }],
+    });
+    const sunsetAddr = await sunsetDir.start();
+    const client = makeClient({
+      directoryConfig: { host: '127.0.0.1', port: sunsetAddr.port, servername: 'localhost' },
+    });
+    try {
+      await client.connectOnline({ account_id: 'alice', credential: 'pw1' });
+      const opts = client.getFallbackOptions();
+      assert.equal(opts.offline, true);
+      assert.equal(opts.lan, true);
+      assert.equal(opts.reason, 'sunset');
+      assert.equal(opts.notices.length, 1);
+    } finally {
+      await client.close();
+      await sunsetDir.stop();
+    }
+  });
+
+  test('TC-27: Hybrid Rollback Sync predicts, rolls back within window, and reconciles', () => {
+    const sync = new InputSynchronizer({
+      sessionId: 's_rb',
+      connGroupId: 'cg_a',
+      syncMode: SyncMode.ROLLBACK_ASSISTED,
+      maxRollbackFrames: 6,
+      inputDelayFrames: 0,
+    });
+    const rollbacks = [];
+    sync.on('rollback', (evt) => rollbacks.push(evt));
+
+    sync.saveSnapshot(0, { x: 0 }, 'h0');
+    sync.queueLocalInput('right');
+    sync.queueLocalInput('right');
+    sync.queueLocalInput('right');
+    sync.predictRemoteInput('cg_b', 1); // predicts 'idle'
+
+    const res = sync.receivePacket({
+      type: 'input.frame',
+      sender_conn_group_id: 'cg_b',
+      frame_number: 1,
+      input_payload_bytes: 'left',
+      redundant_frames: [],
+    });
+    assert.ok(res.rollback);
+    assert.equal(rollbacks.length, 1);
+    assert.equal(rollbacks[0].to_frame, 1);
+    assert.ok(rollbacks[0].depth <= 6);
+    assert.equal(rollbacks[0].clamped, false);
+
+    const recon = sync.reconcileRollback({
+      toFrame: 1,
+      applyInput: (st, _f, input) => ({ x: st.x + (input === 'right' ? 1 : 0) }),
+      computeChecksum: (st) => `x_${st.x}`,
+    });
+    assert.ok(recon);
+    assert.equal(recon.checksum, 'x_1');
+  });
+
+  test('TC-28: Adaptive Jitter Delay adjusts smoothly at safe frame boundaries', () => {
+    const sync = new InputSynchronizer({
+      sessionId: 's_jit',
+      connGroupId: 'cg_a',
+      tickRateHz: 60,
+      inputDelayFrames: 1,
+      minDelayFrames: 1,
+      maxDelayFrames: 6,
+      jitterWindowSamples: 4,
+      safeDelayChangeIntervalFrames: 10,
+    });
+    const changes = [];
+    sync.on('delay_adjusted', (evt) => changes.push(evt));
+
+    // Not on boundary -> unchanged
+    const mid = sync.recordArrivalSample(50, { currentFrame: 5 });
+    assert.equal(mid.changed, false);
+
+    // On boundary with high jitter -> steps up smoothly by +1
+    sync.recordArrivalSample(50, { currentFrame: 9 });
+    const up = sync.recordArrivalSample(50, { currentFrame: 10 });
+    assert.equal(up.changed, true);
+    assert.equal(up.delay, 2);
+
+    // Low jitter samples -> steps back down smoothly by -1 on boundary
+    for (let i = 0; i < 4; i++) sync.recordArrivalSample(4, { currentFrame: 11 + i });
+    const down = sync.recordArrivalSample(4, { currentFrame: 20 });
+    assert.equal(down.changed, true);
+    assert.equal(down.delay, 1);
+    assert.equal(changes.length, 2);
+  });
+
+  test('TC-29: Mid-Match Reconnect restores session from verified snapshot', async () => {
+    const a = makeClient();
+    const b = makeClient();
+    await a.connectOnline({ account_id: 'alice', credential: 'pw1' });
+    await b.connectOnline({ account_id: 'bob', credential: 'pw2' });
+
+    const session = await a.createSession({ mode_id: 'resume_test', topology: Topology.PEER_HOSTED });
+    await b.joinSession(session.session_id);
+    await Promise.all([a.connectToCurrentSession(), b.connectToCurrentSession()]);
+
+    const tokenInfo = await b.issueResumeToken(5000);
+    await a._rpcAuthed('session.saveSnapshot', {
+      session_id: session.session_id,
+      snapshot_frame: 120,
+      snapshot_checksum: 'snap_abc',
+      snapshot_bytes: 'eyJzY29yZSI6MX0=',
+      trailing_inputs: ['pass'],
+    });
+
+    const restored = await b.reconnectWithToken(session.session_id, tokenInfo.resume_token, 'snap_abc');
+    assert.equal(restored.snapshot.snapshot_frame, 120);
+    assert.equal(restored.snapshot.snapshot_checksum, 'snap_abc');
+    assert.equal(b.state, ClientState.IN_MATCH);
+
+    await a.finishMatch();
+    await a.close();
+    await b.close();
+  });
+
+  test('TC-30: Resume Token Security rejects reused or expired resume tokens', async () => {
+    const a = makeClient();
+    await a.connectOnline({ account_id: 'alice', credential: 'pw1' });
+    const session = await a.createSession({ mode_id: 'rsm_sec', topology: Topology.DISABLED });
+
+    const singleUse = await a.issueResumeToken(5000);
+    await a.reconnectWithToken(session.session_id, singleUse.resume_token);
+    await assert.rejects(
+      () => a.reconnectWithToken(session.session_id, singleUse.resume_token),
+      (err) => err.code === ErrorCode.RESUME_TOKEN_INVALID,
+    );
+
+    const shortLived = await a.issueResumeToken(25);
+    await delay(45);
+    await assert.rejects(
+      () => a.reconnectWithToken(session.session_id, shortLived.resume_token),
+      (err) => err.code === ErrorCode.RESUME_TOKEN_INVALID,
+    );
+
+    await a.finishMatch();
+    await a.close();
+  });
+
+  test('TC-31: Pre-Match Preview & Ping Cap refuses pairing above user max_rtt_ms', async () => {
+    const a = makeClient();
+    const b = makeClient();
+    await a.connectOnline({ account_id: 'alice', credential: 'pw1' });
+    await b.connectOnline({ account_id: 'bob', credential: 'pw2' });
+
+    // b has 110ms RTT; a caps at 50ms -> must NOT pair
+    await a.startMatchmaking({ mode_id: 'cap_test', max_rtt_ms: 50, estimated_rtt_ms: 30 });
+    const resFar = await b.startMatchmaking({ mode_id: 'cap_test', estimated_rtt_ms: 110 });
+    assert.equal(resFar.status, 'searching');
+    await b.cancelMatchmaking();
+
+    // Now pair with a 30ms opponent -> matches and includes pre_match_preview
+    const assignedA = waitForEvent(a, 'session_assigned');
+    const resNear = await b.startMatchmaking({ mode_id: 'cap_test', estimated_rtt_ms: 30, ping_site_alias: 'eu-west' });
+    assert.equal(resNear.status, 'matched');
+    const sess = await assignedA;
+    assert.equal(sess.pre_match_preview.estimated_rtt_ms, 30);
+    assert.equal(sess.pre_match_preview.meets_user_ping_cap, true);
+    assert.equal(sess.pre_match_preview.topology, 'direct_p2p');
+
+    await a.finishMatch();
+    await a.close();
+    await b.close();
+  });
+
+  test('TC-32: Report Verification & Disputes flags conflicting scores and rolls back provisional credit', async () => {
+    const a = makeClient();
+    const b = makeClient();
+    await a.connectOnline({ account_id: 'alice', credential: 'pw1' });
+    await b.connectOnline({ account_id: 'bob', credential: 'pw2' });
+
+    const session = await a.createSession({ mode_id: 'dispute_mode', topology: Topology.DISABLED });
+    const rA = await a._rpcAuthed('report.submit', {
+      report: {
+        reporting_id: session.reporting_id,
+        mode_schema_type: 'dispute_mode',
+        termination_reason: TerminationReason.COMPLETED,
+        checkpoint_hash: 'hash_A',
+        player_reports: [{ player_id: 'alice', team_id: 0, score: 3 }, { player_id: 'bob', team_id: 1, score: 0 }],
+      },
+    });
+    assert.equal(rA.verification_status, VerificationStatus.PENDING);
+
+    const rB = await b._rpcAuthed('report.submit', {
+      report: {
+        reporting_id: session.reporting_id,
+        mode_schema_type: 'dispute_mode',
+        termination_reason: TerminationReason.COMPLETED,
+        checkpoint_hash: 'hash_B',
+        player_reports: [{ player_id: 'alice', team_id: 0, score: 0 }, { player_id: 'bob', team_id: 1, score: 3 }],
+      },
+    });
+    assert.equal(rB.verification_status, VerificationStatus.DISPUTED);
+
+    const board = await a._rpcAuthed('social.getLeaderboard', { mode_id: 'dispute_mode' });
+    const aliceScore = board.find((e) => e.player_id === 'alice')?.score ?? 0;
+    assert.equal(aliceScore, 0);
+
+    await a.close();
+    await b.close();
+  });
+
+  test('TC-33: Opt-In Telemetry & Redacted Export skips telemetry and strips secrets/IPs', async () => {
+    const client = makeClient({ qosBaseUrl: 'https://127.0.0.1:1', telemetryOptIn: false, buildHash: 'b_999' });
+    await client.connectOnline({ account_id: 'alice', credential: 'pw1' });
+
+    assert.equal(client.telemetryQueue.length, 0);
+    const flush = await client.flushTelemetry();
+    assert.equal(flush.accepted, 0);
+    assert.equal(flush.skipped, 'opt_out');
+
+    const bundle = client.exportDiagnostics();
+    assert.equal(bundle.redacted, true);
+    assert.equal(bundle.build_hash, 'b_999');
+    const serialized = JSON.stringify(bundle);
+    assert.ok(!serialized.includes(client.identity.access_token));
+    assert.ok(!serialized.includes(client.identity.refresh_token));
+    assert.ok(!/\b127\.0\.0\.1\b/.test(serialized));
+
+    await client.close();
   });
 });

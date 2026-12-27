@@ -1,17 +1,23 @@
 import { EventEmitter } from 'node:events';
 import tls from 'node:tls';
+import { LobbyArbitratorManager } from './arbitrator.mjs';
 import {
   ClientState,
+  ControlPlaneState,
   DEFAULT_CONFIG,
   ErrorCode,
   TerminationReason,
   VoipTopology,
 } from './constants.mjs';
+import { ControlPlaneReconnectManager } from './control-plane.mjs';
 import { resolveDirectoryEndpoint } from './directory-service.mjs';
 import { buildRedactedDiagnosticBundle } from './diagnostics.mjs';
+import { SingleSinkTelemetry } from './endpoint-policy.mjs';
 import { MultiplayerError } from './errors.mjs';
 import { InputSynchronizer } from './input-sync.mjs';
+import { NetworkQualityIndicatorEngine } from './network-indicator.mjs';
 import { NetworkProber } from './network-prober.mjs';
+import { buildMatchReportEnvelope, OfflineReportQueue } from './offline-report-queue.mjs';
 import { RpcConnection } from './protocol.mjs';
 import { MatchTransport } from './transport.mjs';
 import { VoiceService } from './voice-service.mjs';
@@ -77,6 +83,22 @@ export class MultiplayerClient extends EventEmitter {
     this.buildHash = buildHash;
     this.errorCodes = [];
     this.telemetryQueue = [];
+    this.socialOnline = false;
+    this.arbitratorCache = new LobbyArbitratorManager();
+
+    this.telemetrySink = new SingleSinkTelemetry({
+      telemetryAllowed: this.telemetryOptIn,
+      environment: this.environment,
+      allowLoopback: true,
+    });
+
+    this.networkIndicator = new NetworkQualityIndicatorEngine();
+    this.controlPlane = new ControlPlaneReconnectManager();
+    this.controlPlane.on('state', (cpState) => {
+      this.socialOnline = cpState === ControlPlaneState.CONNECTED;
+      this.emit('control_plane_state', cpState);
+    });
+    this.offlineReportQueue = new OfflineReportQueue();
 
     this.prober = new NetworkProber({
       qosBaseUrl,
@@ -87,7 +109,10 @@ export class MultiplayerClient extends EventEmitter {
       ssdpPort,
       onTelemetry: (evt) => {
         if (evt?.error_code) this.errorCodes.push(evt.error_code);
-        if (this.telemetryOptIn) this.telemetryQueue.push(evt);
+        if (this.telemetryOptIn) {
+          this.telemetryQueue.push(evt);
+          this.telemetrySink.emit(evt?.event ?? 'qos_event', evt, 'qos');
+        }
       },
     });
 
@@ -199,6 +224,8 @@ export class MultiplayerClient extends EventEmitter {
       autoIncrement: this.autoIncrementPort,
     });
     this.networkProfile = await this.prober.probe({ localPort: bound.port, force: true });
+    this.socialOnline = true;
+    this.controlPlane.reset();
 
     this._setState(ClientState.READY);
     return {
@@ -277,6 +304,27 @@ export class MultiplayerClient extends EventEmitter {
       }).catch(() => {});
       if (this.state === ClientState.HOST_MIGRATION) {
         this._setState(ClientState.IN_MATCH);
+      }
+      return;
+    }
+
+    if (event === 'arbitrator.updated' && data?.arbitrator_state) {
+      const applied = this.arbitratorCache.applyIncomingState(data.arbitrator_state);
+      if (applied.accepted) {
+        this.emit('arbitrator_updated', applied.state);
+      } else {
+        this.emit('arbitrator_stale_discarded', applied);
+      }
+      return;
+    }
+
+    if (event === 'arbitrator.handoff' && data?.arbitrator_state) {
+      const applied = this.arbitratorCache.applyIncomingState(data.arbitrator_state);
+      if (applied.accepted) {
+        if (this.currentSession) {
+          this.currentSession.host_player_id = applied.state.arbitrator_player_id;
+        }
+        this.emit('arbitrator_handoff', data);
       }
       return;
     }
@@ -422,10 +470,63 @@ export class MultiplayerClient extends EventEmitter {
   }
 
   async flushTelemetry() {
+    this.telemetrySink.setConsent(this.telemetryOptIn);
     if (!this.telemetryOptIn) return { accepted: 0, skipped: 'opt_out' };
     if (!this.rpc || !this.telemetryQueue.length) return { accepted: 0 };
     const batch = this.telemetryQueue.splice(0, this.telemetryQueue.length);
     return this.rpc.request('telemetry.upload', { events: batch });
+  }
+
+  async checkPreInviteCrossplay(targetDescriptor, localDescriptor = {}, { targetAccountId = null, globalEnabled = true } = {}) {
+    return this._rpcAuthed('crossplay.checkInvite', {
+      local_descriptor: localDescriptor,
+      target_descriptor: targetDescriptor,
+      target_account_id: targetAccountId,
+      global_enabled: globalEnabled,
+    });
+  }
+
+  /**
+   * Isolated control-plane auto-reconnect (FR-66).
+   * Never mutates match-plane state (state, sync, transport, or currentSession).
+   */
+  async handleControlPlaneDisconnect(connectFn, { idleOrNonResumable = false } = {}) {
+    this.socialOnline = false;
+    const outcome = await this.controlPlane.reconnect(connectFn, { idleOrNonResumable });
+    this.socialOnline = outcome.ok;
+    return outcome;
+  }
+
+  queueOfflineReport(reportInput) {
+    return this.offlineReportQueue.enqueue(reportInput);
+  }
+
+  async flushOfflineReports() {
+    if (!this.rpc) return [];
+    return this.offlineReportQueue.replay(
+      (entry) => this._rpcAuthed('report.submit', { report: entry }),
+    );
+  }
+
+  async submitMatchReportEnvelope(opts = {}) {
+    const envelope = buildMatchReportEnvelope({
+      reporting_id: opts.reporting_id ?? this.currentSession?.reporting_id,
+      player_id: opts.player_id ?? this.identity?.account_id,
+      mode_schema_type: opts.mode_schema_type ?? this.currentSession?.mode_id ?? 'standard',
+      termination_reason: opts.termination_reason ?? TerminationReason.COMPLETED,
+      match_duration_s: opts.match_duration_s ?? 0,
+      roster: opts.roster ?? [],
+      player_reports: opts.player_reports ?? [],
+      base_player_metrics: opts.base_player_metrics ?? {},
+      mode_extension: opts.mode_extension ?? {},
+      desync_id: opts.desync_id ?? null,
+      checkpoint_hash: opts.checkpoint_hash ?? null,
+      priority: opts.priority ?? 1,
+    });
+    if (!this.rpc) {
+      return { queued: true, entry: this.offlineReportQueue.enqueue(envelope) };
+    }
+    return this._rpcAuthed('report.submit', { report: envelope });
   }
 
   getFallbackOptions() {

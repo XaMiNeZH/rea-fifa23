@@ -55,6 +55,17 @@ export const TerminationReason = Object.freeze({
   HOST_FAILED: 'host_failed',
 });
 
+export const SyncMode = Object.freeze({
+  DELAY_ONLY: 'delay_only',
+  ROLLBACK_ASSISTED: 'rollback_assisted',
+});
+
+export const VerificationStatus = Object.freeze({
+  VERIFIED: 'verified',
+  PENDING: 'pending',
+  DISPUTED: 'disputed',
+});
+
 export const ErrorCode = Object.freeze({
   DIRECTORY_UNREACHABLE: 'DIRECTORY_UNREACHABLE',
   TLS_VALIDATION_FAILED: 'TLS_VALIDATION_FAILED',
@@ -76,6 +87,10 @@ export const ErrorCode = Object.freeze({
   REQUEST_CANCELLED: 'REQUEST_CANCELLED',
   INVALID_STATE: 'INVALID_STATE',
   UNKNOWN_METHOD: 'UNKNOWN_METHOD',
+  RESUME_TOKEN_INVALID: 'RESUME_TOKEN_INVALID',
+  SNAPSHOT_CHECKSUM_MISMATCH: 'SNAPSHOT_CHECKSUM_MISMATCH',
+  BACKEND_SUNSET: 'BACKEND_SUNSET',
+  PING_CAP_EXCEEDED: 'PING_CAP_EXCEEDED',
 });
 
 export const LAN_MAGIC = 'MPNLAN01';
@@ -99,4 +114,13 @@ export const DEFAULT_CONFIG = Object.freeze({
   lanBeaconIntervalMs: 120,
   lanExpiryMultiplier: 3,
   maxTelemetryRetries: 2,
+  syncMode: 'delay_only',
+  minDelayFrames: 1,
+  maxDelayFrames: 6,
+  maxRollbackFrames: 6,
+  snapshotIntervalFrames: 30,
+  jitterWindowSamples: 10,
+  safeDelayChangeIntervalFrames: 10,
+  reconnectGraceWindowMs: 15_000,
+  telemetryOptIn: false,
 });

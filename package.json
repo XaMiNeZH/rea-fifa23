@@ -1,0 +1,14 @@
+{
+  "name": "multiplayer-session-engine",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Clean-room implementation of the multiplayer networking and session specification in spec.md",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "test": "node --test test/spec.test.mjs",
+    "test:verbose": "node --test --test-reporter=spec test/spec.test.mjs"
+  }
+}

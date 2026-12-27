@@ -1,0 +1,421 @@
+import crypto from 'node:crypto';
+import tls from 'node:tls';
+import { CrossplayPolicy, ErrorCode, TerminationReason, Topology, VoipTopology } from './constants.mjs';
+import { MultiplayerError } from './errors.mjs';
+import { RpcConnection } from './protocol.mjs';
+
+/**
+ * Cloud Matchmaking, Session, Social, Host Migration & Idempotent Reporting Backend.
+ * Serves length-prefixed JSON RPC over strict TLS.
+ */
+export class MatchmakingBackend {
+  constructor({
+    tlsOptions,
+    identityService,
+    dedicatedServer = null,
+    relayService = null,
+    host = '127.0.0.1',
+    port = 0,
+    dedicatedServerAvailable = true,
+  }) {
+    this.tlsOptions = tlsOptions;
+    this.identityService = identityService;
+    this.dedicatedServer = dedicatedServer;
+    this.relayService = relayService;
+    this.host = host;
+    this.port = port;
+    this.dedicatedServerAvailable = dedicatedServerAvailable;
+
+    this.server = null;
+    this.connections = new Map(); // account_id -> RpcConnection
+    this.allRpcs = new Set();
+    this.sessions = new Map(); // session_id -> session
+    this.searchQueue = []; // { account_id, criteria, conn_group_id, rpc, cancelled, delaySetupMs }
+    this.groups = new Map(); // group_id -> { group_id, members: Set }
+    this.friends = new Map(); // account_id -> Set<friend_id>
+    this.presence = new Map(); // account_id -> status
+    this.reports = new Map(); // `${reporting_id}:${player_id}` -> report
+    this.telemetryEvents = [];
+    this.desyncRecords = [];
+    this.leaderboards = new Map(); // mode_id -> Map<player_id, score>
+  }
+
+  async start() {
+    return new Promise((resolve, reject) => {
+      this.server = tls.createServer(this.tlsOptions, (socket) => {
+        const rpc = new RpcConnection(socket);
+        let sessionAuth = null;
+        this.allRpcs.add(rpc);
+
+        rpc.on('error', () => {});
+        rpc.on('close', () => {
+          this.allRpcs.delete(rpc);
+          if (sessionAuth) {
+            this.connections.delete(sessionAuth.account_id);
+            this._removeFromQueue(sessionAuth.account_id);
+          }
+        });
+
+        rpc.on('request', async (msg) => {
+          try {
+            const result = await this._dispatch(msg, rpc, () => sessionAuth, (val) => { sessionAuth = val; });
+            rpc.respond(msg.id, result);
+          } catch (err) {
+            rpc.respondError(msg.id, err);
+          }
+        });
+      });
+
+      this.server.once('error', reject);
+      this.server.listen(this.port, this.host, () => {
+        this.port = this.server.address().port;
+        resolve({ host: this.host, port: this.port });
+      });
+    });
+  }
+
+  async stop() {
+    for (const rpc of this.allRpcs) rpc.close();
+    this.allRpcs.clear();
+    this.connections.clear();
+    if (!this.server) return;
+    await new Promise((resolve) => this.server.close(() => resolve()));
+    this.server = null;
+  }
+
+  _requireAuth(rpc, getAuth, msg) {
+    const token = msg.metadata?.authorization?.replace(/^Bearer\s+/i, '');
+    if (token) {
+      const acct = this.identityService.validateToken(token);
+      return acct;
+    }
+    const auth = getAuth();
+    if (!auth) throw new MultiplayerError(ErrorCode.AUTH_FAILED, 'Not authenticated');
+    return this.identityService.validateToken(auth.access_token);
+  }
+
+  _removeFromQueue(accountId) {
+    this.searchQueue = this.searchQueue.filter((item) => item.account_id !== accountId);
+  }
+
+  _areCrossplayCompatible(acctA, policyA, acctB, policyB) {
+    if (acctA.platform_id === acctB.platform_id) return true;
+    const effectiveA = acctA.crossplay_opt_in === 'enabled' && policyA !== CrossplayPolicy.MUST_MATCH;
+    const effectiveB = acctB.crossplay_opt_in === 'enabled' && policyB !== CrossplayPolicy.MUST_MATCH;
+    return effectiveA && effectiveB;
+  }
+
+  _notifySession(session, event, data) {
+    for (const p of session.players) {
+      const rpc = this.connections.get(p.player_id);
+      if (rpc) rpc.notify(event, { session_id: session.session_id, ...data });
+    }
+  }
+
+  _buildSession(params) {
+    const session_id = `sess_${crypto.randomBytes(6).toString('hex')}`;
+    const reporting_id = `rep_${crypto.randomBytes(6).toString('hex')}`;
+    const topology = params.topology ?? Topology.PEER_TO_PEER_FULL_MESH;
+    const tunnelKeyHex = params.enable_tunnel ? crypto.randomBytes(32).toString('hex') : null;
+
+    if (topology === Topology.DEDICATED_SERVER && (!this.dedicatedServerAvailable || !this.dedicatedServer)) {
+      throw new MultiplayerError(ErrorCode.DEDICATED_SERVER_UNAVAILABLE, 'No dedicated server capacity available');
+    }
+
+    const session = {
+      session_id,
+      reporting_id,
+      mode_id: params.mode_id ?? 'standard',
+      state: 'assigned',
+      topology,
+      voip_topology: params.voip_topology ?? VoipTopology.DISABLED,
+      host_player_id: params.host_player_id ?? null,
+      max_players: params.max_players ?? 2,
+      entry_criteria: params.entry_criteria ?? {},
+      settings: params.settings ?? {},
+      attributes: params.attributes ?? {},
+      players: params.players ?? [],
+      dedicated_endpoint: topology === Topology.DEDICATED_SERVER ? this.dedicatedServer.getEndpoint() : null,
+      relay_endpoint: params.allow_relay !== false && this.relayService ? this.relayService.getEndpoint() : null,
+      allow_relay: params.allow_relay !== false,
+      tunnel_config: tunnelKeyHex ? { cipher: 'aes-256-gcm', key_hex: tunnelKeyHex } : null,
+    };
+    this.sessions.set(session_id, session);
+    return session;
+  }
+
+  async _dispatch(msg, rpc, getAuth, setAuth) {
+    const { method, params = {} } = msg;
+
+    switch (method) {
+      case 'auth.login': {
+        const issued = this.identityService.authenticate(params);
+        setAuth(issued);
+        this.connections.set(issued.account_id, rpc);
+        this.presence.set(issued.account_id, 'online');
+        return issued;
+      }
+
+      case 'auth.refresh': {
+        const refreshed = this.identityService.refreshToken(params.refresh_token, params.token_ttl_ms);
+        setAuth(refreshed);
+        this.connections.set(refreshed.account_id, rpc);
+        return refreshed;
+      }
+
+      case 'auth.setCrossplay': {
+        const acct = this._requireAuth(rpc, getAuth, msg);
+        const updated = this.identityService.setCrossplayOptIn(acct.account_id, params.crossplay_opt_in);
+        rpc.notify('identity.crossplayUpdated', updated);
+        return updated;
+      }
+
+      case 'social.lookupUsers': {
+        this._requireAuth(rpc, getAuth, msg);
+        return this.identityService.lookupUsers(params);
+      }
+
+      case 'social.setPresence': {
+        const acct = this._requireAuth(rpc, getAuth, msg);
+        this.presence.set(acct.account_id, params.status ?? 'online');
+        return { account_id: acct.account_id, status: this.presence.get(acct.account_id) };
+      }
+
+      case 'social.getLeaderboard': {
+        this._requireAuth(rpc, getAuth, msg);
+        const board = this.leaderboards.get(params.mode_id ?? 'standard') ?? new Map();
+        return [...board.entries()]
+          .map(([player_id, score]) => ({ player_id, score }))
+          .sort((a, b) => b.score - a.score);
+      }
+
+      case 'group.create': {
+        const acct = this._requireAuth(rpc, getAuth, msg);
+        const group_id = `grp_${crypto.randomBytes(4).toString('hex')}`;
+        const members = new Set([acct.account_id, ...(params.member_ids ?? [])]);
+        this.groups.set(group_id, { group_id, members });
+        return { group_id, members: [...members] };
+      }
+
+      case 'matchmaking.start': {
+        const acct = this._requireAuth(rpc, getAuth, msg);
+        const criteria = params.criteria ?? {};
+        const connGroupId = params.conn_group_id ?? `cg_${acct.account_id}`;
+        const endpoint = params.endpoint ?? null;
+        const policy = criteria.crossplay_policy ?? (acct.crossplay_opt_in === 'enabled' ? CrossplayPolicy.ALLOW_CROSS : CrossplayPolicy.MUST_MATCH);
+
+        // Try pairing with an existing queued player
+        const idx = this.searchQueue.findIndex((cand) => {
+          if (cand.cancelled) return false;
+          if ((cand.criteria.mode_id ?? 'standard') !== (criteria.mode_id ?? 'standard')) return false;
+          const candAcct = this.identityService.accounts.get(cand.account_id);
+          if (!candAcct) return false;
+          const candPolicy = cand.criteria.crossplay_policy ?? (candAcct.crossplay_opt_in === 'enabled' ? CrossplayPolicy.ALLOW_CROSS : CrossplayPolicy.MUST_MATCH);
+          return this._areCrossplayCompatible(acct, policy, candAcct, candPolicy);
+        });
+
+        if (idx === -1) {
+          this.searchQueue.push({
+            account_id: acct.account_id,
+            criteria: { ...criteria, crossplay_policy: policy },
+            conn_group_id: connGroupId,
+            endpoint,
+            rpc,
+            cancelled: false,
+            delaySetupMs: params.delay_setup_ms ?? 0,
+          });
+          return { status: 'searching' };
+        }
+
+        const [opponent] = this.searchQueue.splice(idx, 1);
+        const oppAcct = this.identityService.accounts.get(opponent.account_id);
+        const topology = criteria.topology ?? opponent.criteria.topology ?? Topology.PEER_TO_PEER_FULL_MESH;
+
+        const session = this._buildSession({
+          mode_id: criteria.mode_id ?? 'standard',
+          topology,
+          voip_topology: criteria.voip_topology ?? VoipTopology.DISABLED,
+          host_player_id: topology === Topology.PEER_HOSTED ? opponent.account_id : null,
+          max_players: criteria.team_size ? criteria.team_size * 2 : 2,
+          allow_relay: criteria.allow_relay !== false,
+          enable_tunnel: Boolean(criteria.enable_tunnel),
+          players: [
+            {
+              player_id: oppAcct.account_id,
+              persona_id: oppAcct.persona_id,
+              platform_id: oppAcct.platform_id,
+              team_id: 0,
+              role_slot: 0,
+              conn_group_id: opponent.conn_group_id,
+              endpoint: opponent.endpoint,
+              connection_state: 'connecting',
+            },
+            {
+              player_id: acct.account_id,
+              persona_id: acct.persona_id,
+              platform_id: acct.platform_id,
+              team_id: 1,
+              role_slot: 0,
+              conn_group_id: connGroupId,
+              endpoint,
+              connection_state: 'connecting',
+            },
+          ],
+        });
+
+        const setupDelay = Math.max(opponent.delaySetupMs, params.delay_setup_ms ?? 0);
+        if (setupDelay > 0) {
+          setTimeout(() => {
+            this._notifySession(session, 'session.setup', { session });
+          }, setupDelay);
+        } else {
+          this._notifySession(session, 'session.setup', { session });
+        }
+
+        return { status: 'matched', session_id: session.session_id };
+      }
+
+      case 'matchmaking.cancel': {
+        const acct = this._requireAuth(rpc, getAuth, msg);
+        this._removeFromQueue(acct.account_id);
+        return { status: 'cancelled' };
+      }
+
+      case 'session.create': {
+        const acct = this._requireAuth(rpc, getAuth, msg);
+        const session = this._buildSession({
+          ...params,
+          host_player_id: params.topology === Topology.PEER_HOSTED ? acct.account_id : null,
+          players: [
+            {
+              player_id: acct.account_id,
+              persona_id: acct.persona_id,
+              platform_id: acct.platform_id,
+              team_id: 0,
+              role_slot: 0,
+              conn_group_id: params.conn_group_id ?? `cg_${acct.account_id}`,
+              endpoint: params.endpoint ?? null,
+              connection_state: 'connected',
+            },
+          ],
+        });
+        return { session };
+      }
+
+      case 'session.join': {
+        const acct = this._requireAuth(rpc, getAuth, msg);
+        const session = this.sessions.get(params.session_id);
+        if (!session) throw new MultiplayerError(ErrorCode.SESSION_NOT_FOUND, 'Session not found');
+        if (session.players.length >= session.max_players) {
+          throw new MultiplayerError(ErrorCode.CONNECTION_FAILED, 'Session is full');
+        }
+        // Check cross-play compatibility against all existing members
+        for (const existing of session.players) {
+          const existingAcct = this.identityService.accounts.get(existing.player_id);
+          if (!existingAcct) continue;
+          const compatible = this._areCrossplayCompatible(
+            acct,
+            params.crossplay_policy ?? (acct.crossplay_opt_in === 'enabled' ? CrossplayPolicy.ALLOW_CROSS : CrossplayPolicy.MUST_MATCH),
+            existingAcct,
+            existingAcct.crossplay_opt_in === 'enabled' ? CrossplayPolicy.ALLOW_CROSS : CrossplayPolicy.MUST_MATCH,
+          );
+          if (!compatible) {
+            throw new MultiplayerError(
+              ErrorCode.CROSSPLAY_MISMATCH,
+              'Cannot join session due to cross-platform setting mismatch',
+              { joiner_platform: acct.platform_id, host_platform: existingAcct.platform_id },
+            );
+          }
+        }
+        const player = {
+          player_id: acct.account_id,
+          persona_id: acct.persona_id,
+          platform_id: acct.platform_id,
+          team_id: session.players.length % 2,
+          role_slot: Math.floor(session.players.length / 2),
+          conn_group_id: params.conn_group_id ?? `cg_${acct.account_id}`,
+          endpoint: params.endpoint ?? null,
+          connection_state: 'connecting',
+        };
+        session.players.push(player);
+        this._notifySession(session, 'session.playerJoined', { player, players: session.players });
+        return { session };
+      }
+
+      case 'session.leave': {
+        const acct = this._requireAuth(rpc, getAuth, msg);
+        const session = this.sessions.get(params.session_id);
+        if (!session) return { status: 'gone' };
+        session.players = session.players.filter((p) => p.player_id !== acct.account_id);
+        if (session.players.length === 0) {
+          this.sessions.delete(session.session_id);
+          return { status: 'destroyed' };
+        }
+        this._notifySession(session, 'session.playerLeft', { player_id: acct.account_id, players: session.players });
+        return { status: 'left' };
+      }
+
+      case 'session.hostDropped': {
+        const session = this.sessions.get(params.session_id);
+        if (!session) throw new MultiplayerError(ErrorCode.SESSION_NOT_FOUND, 'Session not found');
+        const oldHost = session.host_player_id;
+        session.players = session.players.filter((p) => p.player_id !== oldHost);
+        if (session.topology === Topology.PEER_HOSTED && session.players.length > 0 && params.allow_migration !== false) {
+          const newHost = session.players[0];
+          session.host_player_id = newHost.player_id;
+          this._notifySession(session, 'session.hostMigration', {
+            old_host_id: oldHost,
+            new_host_id: newHost.player_id,
+            players: session.players,
+          });
+          return { migrated: true, new_host_id: newHost.player_id };
+        }
+        session.state = TerminationReason.HOST_FAILED;
+        this._notifySession(session, 'session.ended', { reason: TerminationReason.HOST_FAILED });
+        this.sessions.delete(session.session_id);
+        return { migrated: false, reason: TerminationReason.HOST_FAILED };
+      }
+
+      case 'session.migrationStatus': {
+        this._requireAuth(rpc, getAuth, msg);
+        const session = this.sessions.get(params.session_id);
+        if (!session) return { ok: false };
+        this._notifySession(session, 'session.migrationUpdated', params);
+        return { ok: true };
+      }
+
+      case 'report.submit': {
+        const acct = this._requireAuth(rpc, getAuth, msg);
+        const report = params.report;
+        const key = `${report.reporting_id}:${acct.account_id}`;
+        if (this.reports.has(key)) {
+          return { status: 'duplicate_ignored', reporting_id: report.reporting_id };
+        }
+        this.reports.set(key, { ...report, submitted_by: acct.account_id, received_at_utc: Date.now() });
+        // Only credit leaderboard on non-corrupt outcomes
+        if (report.termination_reason !== TerminationReason.DESYNC) {
+          const modeId = report.mode_schema_type ?? 'standard';
+          if (!this.leaderboards.has(modeId)) this.leaderboards.set(modeId, new Map());
+          const board = this.leaderboards.get(modeId);
+          for (const pr of report.player_reports ?? []) {
+            board.set(pr.player_id, (board.get(pr.player_id) ?? 0) + (pr.score ?? 0));
+          }
+        }
+        return { status: 'accepted', reporting_id: report.reporting_id };
+      }
+
+      case 'telemetry.upload': {
+        this.telemetryEvents.push(...(params.events ?? []));
+        return { accepted: (params.events ?? []).length };
+      }
+
+      case 'desync.upload': {
+        this.desyncRecords.push(params.record);
+        return { status: 'recorded', desync_id: params.record?.desync_id };
+      }
+
+      default:
+        throw new MultiplayerError(ErrorCode.UNKNOWN_METHOD, `Unknown RPC method: ${method}`);
+    }
+  }
+}

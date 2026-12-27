@@ -10,7 +10,7 @@ A developer can implement this specification in any language, engine, or cloud s
 
 - **Online Play (Core Scope):** Cloud-orchestrated multiplayer with endpoint discovery, account authentication, connection quality probing, matchmaking, session replication, real-time input synchronization, relay failover, optional voice chat, and post-match reporting.
 - **Offline Single-Machine Play (Core Scope):** Local play with no backend dependency when the client is launched offline or cannot reach online services.
-- **Local LAN Play (Optional Design Extension):** Peer discovery and direct session hosting on a local subnet without requiring internet access or cloud matchmaking. This is explicitly marked where it appears so implementers can ship either online-only or online + LAN.
+- **Local LAN Play (Core Mode — v2 Upgrade):** First-class peer discovery, manual IP:port join, and direct session hosting on a local subnet without requiring internet access, account login, or cloud matchmaking. Enables offline events and keeps the game playable if cloud servers are unreachable or retired.
 
 ---
 
@@ -188,6 +188,21 @@ stateDiagram-v2
 - **FR-45:** A LAN joiner must also support direct IP:port entry in case subnet broadcast/multicast is blocked.
 - **FR-46:** Version/build hash must match strictly before admitting a LAN player; LAN matches use local display names and do not submit online match reports.
 
+### 4.11 Reliability, Responsiveness & Player Control *(v2 Upgrades)*
+
+- **FR-47 (First-Class Offline & LAN Endurance):** Local LAN play must require zero cloud credentials, tokens, or directory resolution. When the Directory Service reports a sunset/maintenance status or prolonged outage, the client must present a one-click fallback to **Offline** or **Local LAN**.
+- **FR-48 (Dual-Stack & Subnet Portability):** LAN discovery should support IPv4 broadcast/multicast alongside optional IPv6 link-local discovery, falling back cleanly to manual `host:port` entry when multicast/broadcast is blocked by routers or guest Wi-Fi.
+- **FR-49 (Hybrid Delay + Bounded Rollback Sync):** In addition to `delay_only` input sync, the client must support a `rollback_assisted` mode that predicts missing remote inputs, executes within a bounded rollback window (e.g., 4–8 frames) using deterministic state snapshots, and caps misprediction corrections to keep controls responsive without visual warping.
+- **FR-50 (Adaptive Jitter & Delay Smoothing):** Rather than locking a fixed frame delay for the entire match, the sync engine must monitor rolling jitter (variance in arrival times) and adjust delay smoothly within configured min/max bounds (e.g., 1–6 frames), changing delay only at safe frame boundaries.
+- **FR-51 (Mid-Match Reconnect Grace Window):** When a player's connection drops transiently during a match, the session must pause or enter a grace window (default 15 seconds) instead of forfeiting immediately. The reconnecting client authenticates with a single-use, session-bound **resume token**.
+- **FR-52 (State-Snapshot Resync):** Upon valid reconnect, the host or dedicated server transmits a compressed, integrity-checked deterministic state snapshot (plus trailing buffered inputs) so the returning player resumes from the exact authoritative frame without restarting the match.
+- **FR-53 (Pre-Match Network Transparency):** Before confirming match entry, the client must surface exact connection facts: assigned topology (`dedicated_server`, `direct_p2p`, `relayed`, or `lan`), selected regional ping site, estimated RTT, jitter, packet loss, and NAT type.
+- **FR-54 (User Latency Cap & Region Preference):** Players must be able to set an optional **maximum acceptable RTT**, preferred region(s), and an explicit preference to avoid relayed matches when a lower-latency option is available; the UI must warn when relaxing constraints.
+- **FR-55 (Signed Checkpoints & Replay Auditability):** During competitive matches, clients and/or dedicated servers must emit periodic input-hash checkpoints and retain a compact deterministic replay log of inputs and seeds so desyncs or disputed outcomes can be replayed and verified objectively.
+- **FR-56 (Server-Assisted Match Result Verification):** Competitive rankings should treat client-submitted match reports as advisory unless corroborated by matching peer hashes, dedicated-server authority, or verified replay replayability.
+- **FR-57 (Opt-In Telemetry):** Non-essential performance/usage telemetry must be strictly opt-in and off by default in privacy-sensitive regions; disabling telemetry must never affect matchmaking, gameplay, or QoS probing.
+- **FR-58 (One-Click Redacted Diagnostic Export):** The client must allow players to export a local troubleshooting bundle (connection timeline, ping/jitter/loss summary, NAT/UPnP status, topology, and error codes) with tokens, credentials, and raw IP addresses redacted by default.
+
 ---
 
 ## 5. Data Requirements
@@ -226,6 +241,14 @@ All field names below are generic contracts.
 ### 5.8 Optional LAN Beacon Packet
 - `magic`, `protocol_version`, `build_hash`, `session_id`, `host_name`, `mode_id`, `current_players`, `max_players`, `game_port`, `timestamp_ms`.
 
+### 5.9 Upgrade Data Contracts *(v2)*
+- **Sync Policy & Rollback Config:** `sync_mode` (`delay_only` | `rollback_assisted`), `min_delay_frames`, `max_delay_frames`, `max_rollback_frames`, `snapshot_interval_frames`, `jitter_window_samples`.
+- **Resume Token & Snapshot:** `resume_token`, `session_id`, `player_id`, `expires_at_utc`, `snapshot_frame`, `snapshot_checksum`, `snapshot_bytes`, `trailing_inputs[]`.
+- **Pre-Match Network Preview:** `topology` (`dedicated_server` | `direct_p2p` | `relayed` | `lan`), `ping_site_alias`, `region`, `estimated_rtt_ms`, `jitter_ms`, `packet_loss_pct`, `nat_type`, `meets_user_ping_cap` (`boolean`).
+- **Matchmaking User Preferences:** `max_rtt_ms` (nullable), `preferred_regions[]`, `avoid_relay` (`boolean`), `telemetry_opt_in` (`boolean`).
+- **Checkpoint / Dispute Record:** `session_id`, `reporting_id`, `checkpoint_frame`, `seed`, `input_log_digest`, `state_checksum`, `replay_ref` (nullable), `verification_status` (`verified` | `pending` | `disputed`).
+- **Redacted Diagnostic Bundle:** `exported_at_utc`, `client_version`, `build_hash`, `state_transitions[]`, `nat_type`, `upnp_status` (IPs stripped), `selected_ping_site`, `quality_timeline[]`, `error_codes[]`, `redacted` (`true`).
+
 ---
 
 ## 6. Edge Cases & Error Handling
@@ -255,6 +278,14 @@ All field names below are generic contracts.
 | **LAN: broadcast blocked or different subnet** | Allow manual IP:port direct join; validate build hash and show clear mismatch or unreachable error. |
 | **LAN: host exits while clients are in lobby/match** | Stop beacon emission immediately; clients time out after missed heartbeats and return cleanly to lobby browser. |
 | **LAN: build/version mismatch** | Reject join during handshake before entering session state, displaying both versions. |
+| **Backend sunset / prolonged outage *(v2)*** | Surface maintenance/sunset notice immediately and offer one-click launch into **Offline** or **Local LAN** mode with no login wall. |
+| **Max-ping cap yields no matches *(v2)*** | Keep searching within cap; offer a clear user prompt to relax the RTT cap or add regions rather than silently connecting to a high-ping match. |
+| **Transient mid-match drop *(v2)*** | Enter 15 s reconnect grace window; if client returns with valid resume token, transfer verified snapshot and resume; otherwise finalize as `disconnect`. |
+| **Expired or reused resume token *(v2)*** | Reject reconnect cleanly without altering the running match; finalize departed slot as disconnected when grace window expires. |
+| **Snapshot checksum mismatch on reconnect *(v2)*** | Abort resume, log integrity error, and end match with `desync` outcome rather than entering a diverged state. |
+| **Rollback window exceeded *(v2)*** | Clamp rollback depth to `max_rollback_frames`, briefly increase adaptive delay toward safe ceiling, and surface a network warning. |
+| **Conflicting client match reports *(v2)*** | Mark report `disputed`, retain checkpoint/replay digest, and withhold automatic rank/leaderboard update until resolved. |
+| **Diagnostic export with secrets present *(v2)*** | Strip access tokens, refresh tokens, credentials, and raw IP addresses before writing the bundle; mark `redacted: true`. |
 
 ---
 
@@ -287,3 +318,11 @@ All field names below are generic contracts.
 | **TC-23** | LAN Discovery *(Optional)* | Two clients on same subnet, no internet | Host starts LAN lobby; client browses | Client discovers host via beacon, joins directly, and plays using identical input-sync layer. |
 | **TC-24** | LAN Version Check *(Optional)* | Two clients with different `build_hash` | Client attempts direct IP join | Rejected during handshake with version-mismatch message before entering match. |
 | **TC-25** | LAN Host Exit *(Optional)* | Active LAN lobby/match | Close host process | Lobby entry expires after missed beacons; connected client returns cleanly to lobby browser. |
+| **TC-26** | Sunset / Outage LAN Fallback *(v2)* | Directory returns sunset notice or times out | Launch client | Shows sunset/outage banner and allows one-click switch to **Offline** or **Local LAN** with zero login required. |
+| **TC-27** | Hybrid Rollback Sync *(v2)* | `rollback_assisted` mode, `max_rollback_frames = 6` | Drop 3 consecutive remote input packets, then deliver delayed frame | Client predicts locally, rolls back and replays cleanly within window, and matches peer checksum after reconciliation. |
+| **TC-28** | Adaptive Jitter Delay *(v2)* | Simulated jitter rising from 5 ms to 45 ms | Run match for 60 s | Applied frame delay increases smoothly within `[min_delay_frames, max_delay_frames]` only at safe boundaries; decreases gradually after link stabilizes. |
+| **TC-29** | Mid-Match Reconnect *(v2)* | Active match with grace window enabled | Drop client B for 3 s, reconnect with valid resume token | Client B receives verified snapshot + trailing inputs, checksums match, and match resumes seamlessly. |
+| **TC-30** | Resume Token Security *(v2)* | Expired or already-used resume token | Attempt reconnect | Rejected with auth/expired error; active session remains protected. |
+| **TC-31** | Pre-Match Preview & Ping Cap *(v2)* | User sets `max_rtt_ms = 50`; match candidates at 30 ms and 110 ms | Start matchmaking | Shows exact topology, region, RTT, jitter, and NAT before join; never silently assigns the 110 ms match without user approval. |
+| **TC-32** | Report Verification & Disputes *(v2)* | Peer A reports 3–0, Peer B reports 0–3 with mismatched checkpoint hashes | Submit both reports | Backend marks outcome `disputed`, stores checkpoint digests, and does not blindly update leaderboard rankings. |
+| **TC-33** | Opt-In Telemetry & Redacted Export *(v2)* | Telemetry disabled; session contains tokens and IPs | Play and export diagnostic bundle | Zero non-essential telemetry packets sent; exported JSON contains timeline/metrics/errors with tokens and raw IPs redacted (`redacted: true`). |

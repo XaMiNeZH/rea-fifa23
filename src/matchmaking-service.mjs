@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import tls from 'node:tls';
-import { CrossplayPolicy, ErrorCode, TerminationReason, Topology, VoipTopology } from './constants.mjs';
+import { CrossplayPolicy, DEFAULT_CONFIG, ErrorCode, TerminationReason, Topology, VerificationStatus, VoipTopology } from './constants.mjs';
 import { MultiplayerError } from './errors.mjs';
 import { RpcConnection } from './protocol.mjs';
 
@@ -35,6 +35,9 @@ export class MatchmakingBackend {
     this.friends = new Map(); // account_id -> Set<friend_id>
     this.presence = new Map(); // account_id -> status
     this.reports = new Map(); // `${reporting_id}:${player_id}` -> report
+    this.reportGroups = new Map(); // reporting_id -> { reports: Map<player_id, report>, status, credited }
+    this.resumeTokens = new Map(); // resume_token -> { session_id, player_id, expires_at_utc, used }
+    this.sessionSnapshots = new Map(); // session_id -> { snapshot_frame, snapshot_checksum, snapshot_bytes, trailing_inputs }
     this.telemetryEvents = [];
     this.desyncRecords = [];
     this.leaderboards = new Map(); // mode_id -> Map<player_id, score>
@@ -204,14 +207,20 @@ export class MatchmakingBackend {
         const endpoint = params.endpoint ?? null;
         const policy = criteria.crossplay_policy ?? (acct.crossplay_opt_in === 'enabled' ? CrossplayPolicy.ALLOW_CROSS : CrossplayPolicy.MUST_MATCH);
 
-        // Try pairing with an existing queued player
+        // Try pairing with an existing queued player respecting crossplay + user ping caps (FR-54)
+        const userMaxRtt = criteria.max_rtt_ms ?? null;
+        const estimatedRtt = params.estimated_rtt_ms ?? criteria.estimated_rtt_ms ?? 25;
         const idx = this.searchQueue.findIndex((cand) => {
           if (cand.cancelled) return false;
           if ((cand.criteria.mode_id ?? 'standard') !== (criteria.mode_id ?? 'standard')) return false;
           const candAcct = this.identityService.accounts.get(cand.account_id);
           if (!candAcct) return false;
           const candPolicy = cand.criteria.crossplay_policy ?? (candAcct.crossplay_opt_in === 'enabled' ? CrossplayPolicy.ALLOW_CROSS : CrossplayPolicy.MUST_MATCH);
-          return this._areCrossplayCompatible(acct, policy, candAcct, candPolicy);
+          if (!this._areCrossplayCompatible(acct, policy, candAcct, candPolicy)) return false;
+          const pairRtt = Math.max(estimatedRtt, cand.estimatedRtt ?? 25);
+          if (userMaxRtt !== null && pairRtt > userMaxRtt) return false;
+          if (cand.criteria.max_rtt_ms != null && pairRtt > cand.criteria.max_rtt_ms) return false;
+          return true;
         });
 
         if (idx === -1) {
@@ -220,16 +229,22 @@ export class MatchmakingBackend {
             criteria: { ...criteria, crossplay_policy: policy },
             conn_group_id: connGroupId,
             endpoint,
+            estimatedRtt,
             rpc,
             cancelled: false,
             delaySetupMs: params.delay_setup_ms ?? 0,
           });
-          return { status: 'searching' };
+          return {
+            status: 'searching',
+            ping_cap_respected: userMaxRtt !== null,
+            max_rtt_ms: userMaxRtt,
+          };
         }
 
         const [opponent] = this.searchQueue.splice(idx, 1);
         const oppAcct = this.identityService.accounts.get(opponent.account_id);
         const topology = criteria.topology ?? opponent.criteria.topology ?? Topology.PEER_TO_PEER_FULL_MESH;
+        const pairRtt = Math.max(estimatedRtt, opponent.estimatedRtt ?? 25);
 
         const session = this._buildSession({
           mode_id: criteria.mode_id ?? 'standard',
@@ -262,6 +277,19 @@ export class MatchmakingBackend {
             },
           ],
         });
+
+        session.pre_match_preview = {
+          topology: session.topology === Topology.PEER_TO_PEER_FULL_MESH || session.topology === Topology.PEER_TO_PEER_PARTIAL_MESH
+            ? 'direct_p2p'
+            : session.topology,
+          ping_site_alias: criteria.ping_site_alias ?? opponent.criteria.ping_site_alias ?? 'default',
+          region: criteria.region ?? 'default',
+          estimated_rtt_ms: pairRtt,
+          jitter_ms: criteria.jitter_ms ?? 5,
+          packet_loss_pct: criteria.packet_loss_pct ?? 0,
+          nat_type: criteria.nat_type ?? 'unknown',
+          meets_user_ping_cap: userMaxRtt === null || pairRtt <= userMaxRtt,
+        };
 
         const setupDelay = Math.max(opponent.delaySetupMs, params.delay_setup_ms ?? 0);
         if (setupDelay > 0) {
@@ -384,6 +412,54 @@ export class MatchmakingBackend {
         return { ok: true };
       }
 
+      case 'session.issueResumeToken': {
+        const acct = this._requireAuth(rpc, getAuth, msg);
+        const session = this.sessions.get(params.session_id);
+        if (!session) throw new MultiplayerError(ErrorCode.SESSION_NOT_FOUND, 'Session not found');
+        const resume_token = `rsm_${crypto.randomBytes(12).toString('hex')}`;
+        const ttl = params.ttl_ms ?? DEFAULT_CONFIG.reconnectGraceWindowMs;
+        const expires_at_utc = Date.now() + ttl;
+        this.resumeTokens.set(resume_token, {
+          session_id: session.session_id,
+          player_id: acct.account_id,
+          expires_at_utc,
+          used: false,
+        });
+        return { resume_token, session_id: session.session_id, expires_at_utc };
+      }
+
+      case 'session.saveSnapshot': {
+        this._requireAuth(rpc, getAuth, msg);
+        const session = this.sessions.get(params.session_id);
+        if (!session) throw new MultiplayerError(ErrorCode.SESSION_NOT_FOUND, 'Session not found');
+        this.sessionSnapshots.set(session.session_id, {
+          snapshot_frame: params.snapshot_frame,
+          snapshot_checksum: params.snapshot_checksum,
+          snapshot_bytes: params.snapshot_bytes,
+          trailing_inputs: params.trailing_inputs ?? [],
+        });
+        return { saved: true, snapshot_frame: params.snapshot_frame };
+      }
+
+      case 'session.reconnect': {
+        const acct = this._requireAuth(rpc, getAuth, msg);
+        const entry = this.resumeTokens.get(params.resume_token);
+        if (!entry || entry.used || entry.player_id !== acct.account_id || entry.session_id !== params.session_id) {
+          throw new MultiplayerError(ErrorCode.RESUME_TOKEN_INVALID, 'Resume token is invalid or already used');
+        }
+        if (Date.now() >= entry.expires_at_utc) {
+          throw new MultiplayerError(ErrorCode.RESUME_TOKEN_INVALID, 'Resume token has expired');
+        }
+        const session = this.sessions.get(params.session_id);
+        if (!session) throw new MultiplayerError(ErrorCode.SESSION_NOT_FOUND, 'Session no longer exists');
+        const snapshot = this.sessionSnapshots.get(session.session_id) ?? null;
+        if (params.expected_checksum && snapshot && snapshot.snapshot_checksum !== params.expected_checksum) {
+          throw new MultiplayerError(ErrorCode.SNAPSHOT_CHECKSUM_MISMATCH, 'Snapshot checksum mismatch');
+        }
+        entry.used = true;
+        return { session, snapshot };
+      }
+
       case 'report.submit': {
         const acct = this._requireAuth(rpc, getAuth, msg);
         const report = params.report;
@@ -391,17 +467,68 @@ export class MatchmakingBackend {
         if (this.reports.has(key)) {
           return { status: 'duplicate_ignored', reporting_id: report.reporting_id };
         }
-        this.reports.set(key, { ...report, submitted_by: acct.account_id, received_at_utc: Date.now() });
-        // Only credit leaderboard on non-corrupt outcomes
-        if (report.termination_reason !== TerminationReason.DESYNC) {
-          const modeId = report.mode_schema_type ?? 'standard';
-          if (!this.leaderboards.has(modeId)) this.leaderboards.set(modeId, new Map());
-          const board = this.leaderboards.get(modeId);
-          for (const pr of report.player_reports ?? []) {
-            board.set(pr.player_id, (board.get(pr.player_id) ?? 0) + (pr.score ?? 0));
-          }
+        const stored = { ...report, submitted_by: acct.account_id, received_at_utc: Date.now() };
+        this.reports.set(key, stored);
+
+        if (!this.reportGroups.has(report.reporting_id)) {
+          this.reportGroups.set(report.reporting_id, {
+            reports: new Map(),
+            verification_status: VerificationStatus.PENDING,
+            credited: false,
+            mode_id: report.mode_schema_type ?? 'standard',
+            player_scores: new Map(),
+          });
         }
-        return { status: 'accepted', reporting_id: report.reporting_id };
+        const group = this.reportGroups.get(report.reporting_id);
+        group.reports.set(acct.account_id, stored);
+
+        // Compare peer reports & checkpoint hashes for disputes (FR-55, FR-56)
+        const allReports = [...group.reports.values()];
+        const hasConflict = allReports.length >= 2 && allReports.some((r) => {
+          const scoreSigA = JSON.stringify((r.player_reports ?? []).map((p) => [p.player_id, p.score]).sort());
+          const scoreSigB = JSON.stringify((allReports[0].player_reports ?? []).map((p) => [p.player_id, p.score]).sort());
+          const hashConflict = r.checkpoint_hash && allReports[0].checkpoint_hash && r.checkpoint_hash !== allReports[0].checkpoint_hash;
+          return scoreSigA !== scoreSigB || hashConflict;
+        });
+
+        const modeId = report.mode_schema_type ?? 'standard';
+        if (!this.leaderboards.has(modeId)) this.leaderboards.set(modeId, new Map());
+        const board = this.leaderboards.get(modeId);
+
+        if (hasConflict) {
+          // Roll back any provisional credit and mark disputed
+          if (group.credited) {
+            for (const [pid, delta] of group.player_scores.entries()) {
+              board.set(pid, (board.get(pid) ?? 0) - delta);
+            }
+            group.credited = false;
+          }
+          group.verification_status = VerificationStatus.DISPUTED;
+          return {
+            status: VerificationStatus.DISPUTED,
+            verification_status: VerificationStatus.DISPUTED,
+            reporting_id: report.reporting_id,
+          };
+        }
+
+        if (report.termination_reason !== TerminationReason.DESYNC) {
+          if (!group.credited) {
+            for (const pr of report.player_reports ?? []) {
+              const delta = pr.score ?? 0;
+              board.set(pr.player_id, (board.get(pr.player_id) ?? 0) + delta);
+              group.player_scores.set(pr.player_id, delta);
+            }
+            group.credited = true;
+          }
+          group.verification_status = allReports.length >= 2
+            ? VerificationStatus.VERIFIED
+            : VerificationStatus.PENDING;
+        }
+        return {
+          status: 'accepted',
+          verification_status: group.verification_status,
+          reporting_id: report.reporting_id,
+        };
       }
 
       case 'telemetry.upload': {

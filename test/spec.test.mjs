@@ -2,29 +2,51 @@ import assert from 'node:assert/strict';
 import dgram from 'node:dgram';
 import { setTimeout as delay } from 'node:timers/promises';
 import { after, before, describe, test } from 'node:test';
+import { Worker } from 'node:worker_threads';
 import {
+  ArbitratorPhase,
   ClientState,
+  ControlPlaneState,
+  CrossplayCompatibility,
+  CrossplayInputClass,
   CrossplayPolicy,
   DedicatedGameServer,
   DirectoryService,
+  DisconnectReportWaitTracker,
   ErrorCode,
   IdentityService,
   InputSynchronizer,
   LanBrowser,
   LanHost,
+  LeaseState,
+  LeaseType,
   LossAlert,
   MatchmakingBackend,
   MultiplayerClient,
   NatType,
+  NetworkIndicatorLevel,
   NetworkProber,
+  NetworkQualityIndicatorEngine,
+  OfflineReportQueue,
   QosService,
   RelayService,
+  ReservationLeaseManager,
+  SingleSinkTelemetry,
   SyncMode,
   TerminationReason,
   Topology,
+  UI_BRIDGE_ABI_VERSION,
+  UI_BRIDGE_HEADER_VERSION,
+  UiBridgeError,
   VerificationStatus,
   VoipTopology,
   bindUdpPortWithRetry,
+  buildMatchReportEnvelope,
+  createCrossplayDescriptor,
+  createUiBridge,
+  createUiBridgeMessage,
+  evaluateCrossplayCompatibility,
+  validateReleaseEndpoints,
 } from '../src/index.mjs';
 import { createTestCertificates } from './helpers/certs.mjs';
 import { MockUpnpGateway } from './helpers/mock-upnp.mjs';
@@ -119,7 +141,7 @@ after(async () => {
   certs.cleanup();
 });
 
-describe('Spec Verification Suite (TC-01 to TC-33)', () => {
+describe('Spec Verification Suite (TC-01 to TC-41)', () => {
   test('TC-01: Boot / Offline enters Offline immediately with no network calls', async () => {
     const client = makeClient({ offline: true, directoryConfig: null });
     const res = await client.connectOnline({ account_id: 'alice', credential: 'pw1' });
@@ -890,5 +912,538 @@ describe('Spec Verification Suite (TC-01 to TC-33)', () => {
     assert.ok(!/\b127\.0\.0\.1\b/.test(serialized));
 
     await client.close();
+  });
+
+  test('TC-34: ReservationLease Lifecycle handles join, duplicates, disconnect conversion, atomic transfer, and TTL expiry', async () => {
+    const a = makeClient();
+    await a.connectOnline({ account_id: 'alice', credential: 'pw1' });
+
+    const session = await a.createSession({ mode_id: 'coop_lease', topology: Topology.PEER_HOSTED, max_players: 4 });
+    assert.equal(session.session_id.startsWith('sess_'), true);
+
+    // Invalid session rejected
+    await assert.rejects(
+      () => a._rpcAuthed('reservation.createJoin', { session_id: 'sess_nonexistent', owner_player_id: 'bob', seat_slot: 1 }),
+      (err) => err.code === ErrorCode.LEASE_INVALID_SESSION,
+    );
+
+    // Create join lease for bob on seat 1
+    const joinLease = await a._rpcAuthed('reservation.createJoin', {
+      session_id: session.session_id,
+      owner_player_id: 'bob',
+      seat_slot: 1,
+      group_id: 'party_1',
+      join_ttl_ms: 5000,
+    });
+    assert.equal(joinLease.reservation_type, LeaseType.JOIN);
+    assert.equal(joinLease.status, LeaseState.ACTIVE);
+
+    // Duplicate lease rejected
+    await assert.rejects(
+      () => a._rpcAuthed('reservation.createJoin', { session_id: session.session_id, owner_player_id: 'bob', seat_slot: 2 }),
+      (err) => err.code === ErrorCode.LEASE_ALREADY_EXISTS,
+    );
+
+    // Claim lease
+    const claimed = await a._rpcAuthed('reservation.claim', {
+      lease_id: joinLease.lease_id,
+      session_id: session.session_id,
+      player_id: 'bob',
+    });
+    assert.equal(claimed.status, LeaseState.CLAIMED);
+
+    // Convert dropped seat to disconnect lease with independent TTL
+    const discLease = await a._rpcAuthed('reservation.convertDisconnect', {
+      lease_id: joinLease.lease_id,
+      session_id: session.session_id,
+      player_id: 'bob',
+      disconnect_ttl_ms: 4000,
+    });
+    assert.equal(discLease.reservation_type, LeaseType.DISCONNECT);
+    assert.equal(discLease.status, LeaseState.ACTIVE);
+
+    // Atomic transfer to ineligible target leaves original lease intact
+    await assert.rejects(
+      () => a._rpcAuthed('reservation.transfer', {
+        lease_id: discLease.lease_id,
+        to_player_id: 'carol',
+        eligibility_check_policy: createCrossplayDescriptor({
+          platform_family: 'pc',
+          account_opt_in: false,
+        }),
+      }),
+      (err) => err.code === ErrorCode.LEASE_TRANSFER_REJECTED,
+    );
+    const afterFailedTransfer = await a._rpcAuthed('reservation.list', { session_id: session.session_id });
+    assert.equal(afterFailedTransfer[0].owner_player_id, 'bob');
+
+    // Atomic transfer to eligible target swaps owner without losing seat
+    const transferred = await a._rpcAuthed('reservation.transfer', {
+      lease_id: discLease.lease_id,
+      to_player_id: 'dave',
+    });
+    assert.equal(transferred.status, LeaseState.TRANSFERRED);
+    assert.equal(transferred.transferred_from_player_id, 'bob');
+    assert.equal(transferred.transferred_to_player_id, 'dave');
+    assert.equal(transferred.owner_player_id, 'dave');
+
+    // Deterministic TTL expiry reclaims capacity automatically
+    let now = 1_000;
+    const mgr = new ReservationLeaseManager({
+      clock: () => now,
+      sessionValidator: (id) => id === 'sess_local',
+    });
+    const expiring = mgr.createJoinLease({
+      session_id: 'sess_local',
+      owner_player_id: 'eve',
+      seat_slot: 2,
+      join_ttl_ms: 100,
+    });
+    assert.equal(mgr.getActiveCapacityCount('sess_local'), 1);
+    now = 1_150;
+    const expired = mgr.expireStale();
+    assert.equal(expired.length, 1);
+    assert.equal(expired[0].lease_id, expiring.lease_id);
+    assert.equal(mgr.getActiveCapacityCount('sess_local'), 0);
+    assert.throws(
+      () => mgr.claimLease({ lease_id: expiring.lease_id, player_id: 'eve' }),
+      (err) => err.code === ErrorCode.LEASE_EXPIRED,
+    );
+
+    await a.close();
+  });
+
+  test('TC-35: LobbyArbitrator & Migration Handoff discards stale epochs, preserves attributes, and handles timeout', async () => {
+    const a = makeClient();
+    const b = makeClient();
+    const c = makeClient({ platform: 'console' });
+    await a.connectOnline({ account_id: 'alice', credential: 'pw1' });
+    await b.connectOnline({ account_id: 'bob', credential: 'pw2' });
+    await c.connectOnline({ account_id: 'carol', credential: 'pw3' });
+
+    const session = await a.createSession({ mode_id: 'arb_mode', topology: Topology.PEER_HOSTED, max_players: 4 });
+    await b.joinSession(session.session_id);
+    await c.joinSession(session.session_id);
+
+    const initState = await a._rpcAuthed('arbitrator.init', {
+      session_id: session.session_id,
+      arbitrator_player_id: 'alice',
+      arbitration_timeout_ms: 200,
+      default_formation_id: '4-3-3',
+      tactic_preset_id: 'pressing',
+    });
+    assert.equal(initState.state_epoch, 1);
+
+    const updated = await a._rpcAuthed('arbitrator.update', {
+      session_id: session.session_id,
+      state_epoch: 2,
+      group_attributes: { captain: 'alice' },
+      session_attributes: { stadium: 'north_arena' },
+      player_attributes: { alice: { ready: true } },
+    });
+    assert.equal(updated.state_epoch, 2);
+    assert.equal(updated.default_formation_id, '4-3-3');
+
+    // Stale epoch update must be rejected on server and discarded on client cache
+    await assert.rejects(
+      () => a._rpcAuthed('arbitrator.update', {
+        session_id: session.session_id,
+        state_epoch: 1,
+        session_attributes: { stadium: 'stale_arena' },
+      }),
+      (err) => err.code === ErrorCode.ARBITRATOR_STALE_EPOCH,
+    );
+    b.arbitratorCache.applyIncomingState(updated);
+    const staleResult = b.arbitratorCache.applyIncomingState({ ...initState, state_epoch: 1 });
+    assert.equal(staleResult.accepted, false);
+    assert.equal(staleResult.discarded, true);
+    assert.equal(b.arbitratorCache.getState(session.session_id).session_attributes.stadium, 'north_arena');
+
+    // Disconnect arbitrator -> promote successor with incremented epoch and preserved attributes
+    const handoffEventB = new Promise((resolve) => b.once('arbitrator_handoff', resolve));
+    const dropRes = await a._rpcAuthed('session.hostDropped', { session_id: session.session_id });
+    assert.equal(dropRes.migrated, true);
+    assert.equal(dropRes.arbitrator_handoff.previous_arbitrator_player_id, 'alice');
+    assert.equal(dropRes.arbitrator_handoff.new_arbitrator_player_id, 'bob');
+    assert.equal(dropRes.arbitrator_handoff.state_epoch, 3);
+    assert.equal(dropRes.arbitrator_handoff.arbitrator_state.session_attributes.stadium, 'north_arena');
+    assert.equal(dropRes.arbitrator_handoff.arbitrator_state.tactic_preset_id, 'pressing');
+    await handoffEventB;
+
+    // Forced handoff timeout -> exits cleanly with host_failed
+    const timeoutSession = await b.createSession({ mode_id: 'arb_timeout', topology: Topology.PEER_HOSTED, max_players: 4 });
+    await c.joinSession(timeoutSession.session_id);
+    await b._rpcAuthed('arbitrator.init', {
+      session_id: timeoutSession.session_id,
+      arbitrator_player_id: 'bob',
+      arbitration_timeout_ms: 100,
+    });
+    const endedC = new Promise((resolve) => {
+      const handler = (m) => {
+        if (m.event === 'session.ended') {
+          c.removeListener('notification', handler);
+          resolve(m.data);
+        }
+      };
+      c.on('notification', handler);
+    });
+    const timeoutRes = await b._rpcAuthed('session.hostDropped', {
+      session_id: timeoutSession.session_id,
+      handoff_elapsed_ms: 250,
+    });
+    assert.equal(timeoutRes.migrated, false);
+    assert.equal(timeoutRes.reason, TerminationReason.HOST_FAILED);
+    assert.equal(timeoutRes.error_code, ErrorCode.ARBITRATOR_TIMEOUT);
+    assert.equal(timeoutRes.arbitrator_state.status, ArbitratorPhase.TIMED_OUT);
+    const endedData = await endedC;
+    assert.equal(endedData.reason, TerminationReason.HOST_FAILED);
+
+    await a.close();
+    await b.close();
+    await c.close();
+  });
+
+  test('TC-36: Orthogonal Cross-Play Policy returns typed incompatibility reasons without hardcoded platform lists', async () => {
+    const base = {
+      platform_family: 'family_alpha',
+      capabilities: ['net_v3'],
+      input_class: CrossplayInputClass.CONTROLLER,
+      region_allowlist: ['eu-west', 'na-east'],
+      account_opt_in: true,
+      platform_parental_opt_in: true,
+      mode_allowed: true,
+    };
+
+    // Allowed cross-family pair
+    const ok = evaluateCrossplayCompatibility(base, { ...base, platform_family: 'family_beta' });
+    assert.equal(ok.allowed, true);
+    assert.equal(ok.compatibility_result, CrossplayCompatibility.ALLOWED);
+
+    // Disabled global/mode
+    const modeOff = evaluateCrossplayCompatibility({ ...base, mode_allowed: false }, { ...base, platform_family: 'family_beta' });
+    assert.equal(modeOff.compatibility_result, CrossplayCompatibility.DISABLED_GLOBAL);
+
+    // Parental restricted
+    const parental = evaluateCrossplayCompatibility(base, { ...base, platform_family: 'family_beta', platform_parental_opt_in: false });
+    assert.equal(parental.compatibility_result, CrossplayCompatibility.PARENTAL_RESTRICTED);
+
+    // Self opt-out
+    const selfOff = evaluateCrossplayCompatibility({ ...base, account_opt_in: false }, { ...base, platform_family: 'family_beta' });
+    assert.equal(selfOff.compatibility_result, CrossplayCompatibility.DISABLED_SELF);
+
+    // Peer opt-out
+    const peerOff = evaluateCrossplayCompatibility(base, { ...base, platform_family: 'family_beta', account_opt_in: false });
+    assert.equal(peerOff.compatibility_result, CrossplayCompatibility.DISABLED_PEER);
+
+    // Input class mismatch
+    const inputMismatch = evaluateCrossplayCompatibility(base, { ...base, platform_family: 'family_beta', input_class: CrossplayInputClass.KEYBOARD_MOUSE });
+    assert.equal(inputMismatch.compatibility_result, CrossplayCompatibility.INPUT_CLASS_MISMATCH);
+
+    // Region mismatch
+    const regionMismatch = evaluateCrossplayCompatibility(base, { ...base, platform_family: 'family_beta', region_allowlist: ['ap-south'] });
+    assert.equal(regionMismatch.compatibility_result, CrossplayCompatibility.REGION_MISMATCH);
+
+    // Platform capability incompatibility
+    const capMismatch = evaluateCrossplayCompatibility(base, { ...base, platform_family: 'family_gamma', capabilities: ['legacy_v1'] });
+    assert.equal(capMismatch.compatibility_result, CrossplayCompatibility.PLATFORM_INCOMPATIBLE);
+
+    // Pre-invite check over RPC
+    const a = makeClient();
+    await a.connectOnline({ account_id: 'alice', credential: 'pw1' });
+    const rpcCheck = await a.checkPreInviteCrossplay(
+      { platform_family: 'family_omega', input_class: CrossplayInputClass.TOUCH, account_opt_in: true },
+      { platform_family: 'family_alpha', input_class: CrossplayInputClass.CONTROLLER, account_opt_in: true },
+    );
+    assert.equal(rpcCheck.allowed, false);
+    assert.equal(rpcCheck.compatibility_result, CrossplayCompatibility.INPUT_CLASS_MISMATCH);
+    await a.close();
+  });
+
+  test('TC-37: Hysteresis QoS Indicator suppresses 1-sample spikes, enforces safe-zone/cooldown, and honors killswitch', async () => {
+    let now = 10_000;
+    const engine = new NetworkQualityIndicatorEngine({
+      sliding_window_samples: 5,
+      window_range_ms: 10_000,
+      packet_loss_thresholds_pct: [4, 12],
+      safe_zone_recovery_ratio: 0.75, // must drop below 3.0% to recover from warn
+      cooldown_ms: 300,
+    }, { clock: () => now });
+
+    // Baseline good samples
+    engine.recordSample({ packet_loss_pct: 0.5, timestamp_ms: (now += 50) });
+    engine.recordSample({ packet_loss_pct: 0.5, timestamp_ms: (now += 50) });
+    engine.recordSample({ packet_loss_pct: 0.5, timestamp_ms: (now += 50) });
+
+    // Single brief spike must be suppressed
+    let snap = engine.recordSample({ packet_loss_pct: 20, timestamp_ms: (now += 50) });
+    assert.equal(snap.level, NetworkIndicatorLevel.GOOD);
+    assert.equal(snap.visible, false);
+
+    // Sustained high loss escalates to warn/critical
+    engine.recordSample({ packet_loss_pct: 8, timestamp_ms: (now += 50) });
+    snap = engine.recordSample({ packet_loss_pct: 8, timestamp_ms: (now += 50) });
+    assert.equal(snap.level, NetworkIndicatorLevel.WARN);
+    assert.equal(snap.visible, true);
+
+    // Gradual recovery inside unsafe band (3.5% < 4% warn, but >= 3.0% safe zone) must stay warned
+    engine.recordSample({ packet_loss_pct: 3.5, timestamp_ms: (now += 100) });
+    engine.recordSample({ packet_loss_pct: 3.5, timestamp_ms: (now += 100) });
+    snap = engine.recordSample({ packet_loss_pct: 3.5, timestamp_ms: (now += 200) });
+    assert.equal(snap.level, NetworkIndicatorLevel.WARN);
+
+    // Recovery below safe zone inside cooldown stays warned; after cooldown clears to good
+    engine.recordSample({ packet_loss_pct: 1.0, timestamp_ms: (now += 50) });
+    engine.recordSample({ packet_loss_pct: 1.0, timestamp_ms: (now += 50) });
+    snap = engine.recordSample({ packet_loss_pct: 1.0, timestamp_ms: (now += 250) });
+    assert.equal(snap.level, NetworkIndicatorLevel.GOOD);
+    assert.equal(snap.visible, false);
+
+    // Re-escalate and verify killswitch hides immediately while telemetry continues tracking
+    engine.recordSample({ packet_loss_pct: 15, timestamp_ms: (now += 500) });
+    engine.recordSample({ packet_loss_pct: 15, timestamp_ms: (now += 50) });
+    snap = engine.recordSample({ packet_loss_pct: 15, timestamp_ms: (now += 50) });
+    assert.equal(snap.level, NetworkIndicatorLevel.CRITICAL);
+
+    const hidden = engine.setKillswitch(true);
+    assert.equal(hidden.level, NetworkIndicatorLevel.HIDDEN);
+    assert.equal(hidden.visible, false);
+    assert.equal(hidden.suppressed, true);
+    assert.equal(hidden.suppression_reason, 'killswitch');
+    assert.equal(hidden.underlying_level, NetworkIndicatorLevel.CRITICAL);
+  });
+
+  test('TC-38: Control-Plane Auto-Reconnect exhaustion never disrupts active Match-Plane recovery', async () => {
+    const a = makeClient();
+    await a.connectOnline({ account_id: 'alice', credential: 'pw1' });
+
+    const session = await a.createSession({ mode_id: 'isolation_mode', topology: Topology.DEDICATED_SERVER });
+    await a.connectToCurrentSession();
+    assert.equal(a.state, ClientState.IN_MATCH);
+    const activeSessionId = a.currentSession.session_id;
+    const token = await a.issueResumeToken(5000);
+
+    // Force control-plane reconnect to fail past retry limit with small fast backoff
+    a.controlPlane.maxAttempts = 3;
+    a.controlPlane.baseBackoffMs = 5;
+    a.controlPlane.maxBackoffMs = 20;
+
+    let attempts = 0;
+    const cpOutcome = await a.handleControlPlaneDisconnect(async () => {
+      attempts += 1;
+      throw new Error('control stream severed');
+    }, { idleOrNonResumable: true });
+
+    assert.equal(cpOutcome.ok, false);
+    assert.equal(cpOutcome.state, ControlPlaneState.DEGRADED_OFFLINE);
+    assert.equal(attempts, 3);
+    assert.equal(a.socialOnline, false);
+    assert.ok(cpOutcome.aborted_temp_streams >= 3);
+    // Active match-plane session untouched!
+    assert.equal(a.state, ClientState.IN_MATCH);
+    assert.equal(a.currentSession.session_id, activeSessionId);
+
+    // Match-plane recovers independently via resume token and verified snapshot
+    await a._rpcAuthed('session.saveSnapshot', {
+      session_id: activeSessionId,
+      snapshot_frame: 42,
+      snapshot_checksum: 'chk_iso_42',
+      snapshot_bytes: Buffer.from('state42').toString('base64'),
+      trailing_inputs: [],
+    });
+    const resumed = await a.reconnectWithToken(activeSessionId, token.resume_token, 'chk_iso_42');
+    assert.equal(resumed.snapshot.snapshot_frame, 42);
+    assert.equal(a.state, ClientState.IN_MATCH);
+
+    await a.finishMatch();
+    await a.close();
+  });
+
+  test('TC-39: Offline Report Queue enforces cap/eviction, quarantines corrupt entries, replays idempotently, and bounds disconnect wait', async () => {
+    const a = makeClient();
+    const b = makeClient();
+    await a.connectOnline({ account_id: 'alice', credential: 'pw1' });
+    await b.connectOnline({ account_id: 'bob', credential: 'pw2' });
+
+    const queue = new OfflineReportQueue({ maxEntries: 2, maxBytes: 8192 });
+    const corrupt = queue.ingestRaw('{broken_json');
+    assert.equal(corrupt.ok, false);
+    assert.equal(corrupt.quarantined, true);
+
+    const envLow = buildMatchReportEnvelope({
+      reporting_id: 'rep_q_low',
+      player_id: 'alice',
+      mode_schema_type: 'offline_q_mode',
+      player_reports: [{ player_id: 'alice', team_id: 0, score: 1 }],
+      mode_extension: { club_bonus: 5 },
+      priority: 0,
+    });
+    const envHigh1 = buildMatchReportEnvelope({
+      reporting_id: 'rep_q_h1',
+      player_id: 'alice',
+      mode_schema_type: 'offline_q_mode',
+      player_reports: [{ player_id: 'alice', team_id: 0, score: 3 }],
+      priority: 5,
+    });
+    const envHigh2 = buildMatchReportEnvelope({
+      reporting_id: 'rep_q_h2',
+      player_id: 'alice',
+      mode_schema_type: 'offline_q_mode',
+      player_reports: [{ player_id: 'alice', team_id: 0, score: 4 }],
+      priority: 5,
+    });
+
+    queue.enqueue(envLow);
+    queue.enqueue(envHigh1);
+    queue.enqueue(envHigh2); // evicts lowest-priority entry deterministically
+    const statsAfterCap = queue.getStats();
+    assert.equal(statsAfterCap.queued_count, 2);
+    assert.equal(statsAfterCap.evicted_count, 1);
+    assert.equal(statsAfterCap.corrupt_dropped_count, 1);
+    assert.ok(!queue.entries.some((e) => e.reporting_id === 'rep_q_low'));
+
+    // Pre-submit envHigh1 once so replay tests server idempotency
+    await a._rpcAuthed('report.submit', { report: envHigh1 });
+    const replayed = await queue.replay((entry) => a._rpcAuthed('report.submit', { report: entry }));
+    assert.equal(replayed.length, 2);
+    assert.equal(replayed[0].result.status, 'duplicate_ignored');
+    assert.equal(replayed[1].result.status, 'accepted');
+    const board = await a._rpcAuthed('social.getLeaderboard', { mode_id: 'offline_q_mode' });
+    assert.equal(board.find((e) => e.player_id === 'alice')?.score, 7);
+
+    // Disconnect-report wait timer bounds settlement and accepts late peer report idempotently
+    let settledSummary = null;
+    const tracker = new DisconnectReportWaitTracker({ waitMs: 50 });
+    tracker.start({
+      reporting_id: 'rep_disc_wait',
+      expected_players: ['alice', 'bob'],
+      initial_reports: [{ reporting_id: 'rep_disc_wait', player_id: 'alice', score: 2 }],
+      onSettle: (s) => { settledSummary = s; },
+    });
+    await delay(90);
+    assert.ok(settledSummary);
+    assert.equal(settledSummary.settled, true);
+    assert.equal(settledSummary.settlement_reason, 'wait_timer_expired');
+    assert.equal(settledSummary.report_count, 1);
+
+    const late = tracker.submitReport({ reporting_id: 'rep_disc_wait', player_id: 'bob', score: 1 });
+    assert.equal(late.status, 'late_reconciled');
+    const dup = tracker.submitReport({ reporting_id: 'rep_disc_wait', player_id: 'bob', score: 1 });
+    assert.equal(dup.status, 'duplicate_ignored');
+
+    await a.close();
+    await b.close();
+  });
+
+  test('TC-40: Single-Sink Consent-Gated Telemetry & Release Endpoint Hygiene', async () => {
+    const sink = new SingleSinkTelemetry({ telemetryAllowed: false, environment: 'production' });
+    assert.equal(sink.emit('match_started', { mode: 'standard' }, 'matchmaking'), false);
+    assert.equal(sink.queue.length, 0);
+    const optOutFlush = await sink.flush();
+    assert.equal(optOutFlush.accepted, 0);
+    assert.equal(optOutFlush.skipped, 'opt_out');
+
+    // Runtime refuses plaintext HTTP even when consent is false or true
+    assert.throws(
+      () => sink.setEndpointUrl('http://telemetry.example.com/v3/ingest'),
+      (err) => err.code === ErrorCode.TELEMETRY_ENDPOINT_INSECURE,
+    );
+
+    // Release endpoint validator rejects staging, dev, integration, load-test, legacy, and plaintext HTTP
+    const badCheck = validateReleaseEndpoints({
+      staging: 'https://staging.api.example.com',
+      dev: 'https://dev.api.example.com',
+      loadtest: 'https://load-test.api.example.com',
+      legacy: 'https://prod.example.com/legacy-collector',
+      plaintext: 'http://prod.api.example.com/telemetry',
+    });
+    assert.equal(badCheck.valid, false);
+    assert.equal(badCheck.violations.length, 5);
+
+    // Valid production HTTPS endpoints pass
+    const goodCheck = validateReleaseEndpoints({
+      directory: 'https://dir.api.example.com',
+      telemetry: 'https://telemetry.api.example.com/v3/events',
+    });
+    assert.equal(goodCheck.valid, true);
+
+    // Enabled sink uses single domain-only envelope schema
+    sink.setEndpointUrl('https://telemetry.api.example.com/v3/events');
+    sink.setConsent(true);
+    assert.equal(sink.emit('qos_probe_ok', { rtt_ms: 22 }, 'qos'), true);
+    const flushed = await sink.flush(async (events) => ({ accepted: events.length, events }));
+    assert.equal(flushed.accepted, 1);
+    assert.equal(flushed.events[0].sink_version, 3);
+    assert.equal(flushed.events[0].schema_family, 'qos');
+  });
+
+  test('TC-41: Embedded UI Bridge verifies ABI/header versions and processes concurrent worker messages safely', async () => {
+    const badAbi = createUiBridge({ abi_version: 999, header_version: UI_BRIDGE_HEADER_VERSION });
+    assert.equal(badAbi.ok, false);
+    assert.equal(badAbi.error_code, UiBridgeError.ABI_VERSION_MISMATCH);
+    assert.equal(badAbi.handle, null);
+
+    const badHeader = createUiBridge({ abi_version: UI_BRIDGE_ABI_VERSION, header_version: '1.0' });
+    assert.equal(badHeader.ok, false);
+    assert.equal(badHeader.error_code, UiBridgeError.HEADER_VERSION_MISMATCH);
+
+    const created = createUiBridge({
+      abi_version: UI_BRIDGE_ABI_VERSION,
+      header_version: UI_BRIDGE_HEADER_VERSION,
+      user_agent: 'GameShell/3.0',
+    });
+    assert.equal(created.ok, true);
+    const bridge = created.handle;
+
+    bridge.registerHandler('social.echo', async (payload) => ({
+      echo: payload.seq,
+      worker: payload.worker,
+    }));
+
+    // Off-thread non-safe invocation rejected cleanly
+    await assert.rejects(
+      () => bridge.sendMessage(createUiBridgeMessage({
+        channel: 'social.echo',
+        source_thread_safe: false,
+        payload_json: JSON.stringify({ seq: 0 }),
+      })),
+      (err) => err.code === UiBridgeError.OFF_THREAD_VIOLATION,
+    );
+
+    // Concurrent messages dispatched from real Node worker_threads
+    const workerCode = `
+      import { parentPort, workerData } from 'node:worker_threads';
+      for (let i = 0; i < workerData.count; i += 1) {
+        parentPort.postMessage({ worker: workerData.id, seq: i });
+      }
+    `;
+
+    const runWorker = (id, count) => new Promise((resolve, reject) => {
+      const w = new Worker(workerCode, { eval: true, type: 'module', workerData: { id, count } });
+      const pending = [];
+      w.on('message', (data) => {
+        const msg = createUiBridgeMessage({
+          channel: 'social.echo',
+          direction: 'ui_to_host',
+          payload_json: JSON.stringify(data),
+          source_thread_safe: true,
+        });
+        pending.push(bridge.sendMessage(msg));
+      });
+      w.once('error', reject);
+      w.once('exit', async (code) => {
+        if (code !== 0) return reject(new Error(`worker ${id} exited ${code}`));
+        resolve(await Promise.all(pending));
+      });
+    });
+
+    const [r1, r2] = await Promise.all([runWorker('w1', 5), runWorker('w2', 5)]);
+    assert.equal(r1.length + r2.length, 10);
+    assert.equal(bridge.getInfo().processed_count, 10);
+    for (const res of [...r1, ...r2]) {
+      assert.equal(res.error_code, null);
+      assert.equal(res.direction, 'host_to_ui');
+      assert.equal(res.source_thread_safe, true);
+    }
+    bridge.close();
   });
 });
